@@ -53,9 +53,39 @@ namespace ValleyRain
             get
             {
                 string root = ServerConfig.Current.Paths.ResolveSavesRoot();
-                string folder = CurrentSaveFolderName;
+                string folder = ResolveActiveSaveFolderName(root);
                 return Path.Combine(root, folder, folder);
             }
+        }
+
+        /// <summary>Returns a single safe folder name, or empty when the value could escape saves/.</summary>
+        internal static bool IsSafeSaveFolderName(string? folder)
+        {
+            if (string.IsNullOrWhiteSpace(folder))
+                return false;
+            string value = folder.Trim();
+            if (value != folder || value is "." or "..")
+                return false;
+            if (value.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                return false;
+            if (value.Contains('/') || value.Contains('\\') || value.Contains(':'))
+                return false;
+            return string.Equals(Path.GetFileName(value), value, StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// Saves must go back into the folder that was actually loaded (for example a restored
+        /// <c>World_restored_...</c> folder), not a folder name recomputed from farm name + game id.
+        /// </summary>
+        private static string ResolveActiveSaveFolderName(string savesRoot)
+        {
+            string active = (ActiveWorldFolder ?? "").Trim();
+            if (IsSafeSaveFolderName(active) &&
+                Directory.Exists(Path.Combine(savesRoot, active)))
+            {
+                return active;
+            }
+            return CurrentSaveFolderName;
         }
 
         public static string? ResolveSaveFileToLoad(string selectedFolder)
@@ -63,6 +93,11 @@ namespace ValleyRain
             if (string.IsNullOrWhiteSpace(selectedFolder) ||
                 selectedFolder.Equals(SaveSelection.NewWorldChoice, StringComparison.OrdinalIgnoreCase))
             {
+                return null;
+            }
+            if (!IsSafeSaveFolderName(selectedFolder))
+            {
+                Log.Warn("Save", $"Ignoring invalid world folder name '{selectedFolder}'.");
                 return null;
             }
 
@@ -96,6 +131,7 @@ namespace ValleyRain
         }
 
         private static readonly object CommitLock = new();
+        private static readonly object SnapshotLock = new();
         private static readonly Queue<CommitJob> CommitQueue = new();
         private static Thread? CommitThread;
         private static int _pendingCommits;
@@ -117,13 +153,22 @@ namespace ValleyRain
         /// <summary>Waits until every queued save commit has finished, or the timeout elapses.</summary>
         public static bool FlushPendingCommits(TimeSpan timeout) => CommitsIdle.Wait(timeout);
 
+        /// <summary>
+        /// Runs a read-only snapshot of the save folder while the background committer is paused,
+        /// so a backup never captures a half-replaced save file.
+        /// </summary>
+        internal static void RunWithSaveLock(Action action)
+        {
+            lock (SnapshotLock)
+                action();
+        }
+
         private static bool EnqueueCommit(CommitJob job)
         {
-            Interlocked.Increment(ref _pendingCommits);
-            CommitsIdle.Reset();
-
             lock (CommitLock)
             {
+                _pendingCommits++;
+                CommitsIdle.Reset();
                 CommitQueue.Enqueue(job);
                 if (CommitThread is not { IsAlive: true })
                 {
@@ -154,8 +199,11 @@ namespace ValleyRain
 
                 try
                 {
-                    BackupAndReplace(job.TempData, job.FinalData);
-                    BackupAndReplace(job.TempInfo, job.FinalInfo);
+                    lock (SnapshotLock)
+                    {
+                        BackupAndReplace(job.TempData, job.FinalData);
+                        BackupAndReplace(job.TempInfo, job.FinalInfo);
+                    }
                     long size = 0;
                     try { size = new FileInfo(job.FinalData).Length; } catch { }
                     Log.Info("Save", $"Saved world '{job.FolderName}' to {job.FinalData} ({size / 1024} KB, {job.ElapsedMs} ms).");
@@ -171,8 +219,12 @@ namespace ValleyRain
                 finally
                 {
                     job.Done.Set();
-                    if (Interlocked.Decrement(ref _pendingCommits) == 0)
-                        CommitsIdle.Set();
+                    lock (CommitLock)
+                    {
+                        _pendingCommits = Math.Max(0, _pendingCommits - 1);
+                        if (_pendingCommits == 0)
+                            CommitsIdle.Set();
+                    }
                 }
             }
         }
@@ -183,7 +235,7 @@ namespace ValleyRain
 
             var sw = Stopwatch.StartNew();
             string savesRoot = ServerConfig.Current.Paths.ResolveSavesRoot();
-            string folderName = CurrentSaveFolderName;
+            string folderName = ResolveActiveSaveFolderName(savesRoot);
             string saveDir = Path.Combine(savesRoot, folderName);
             string finalDataPath = Path.Combine(saveDir, folderName);
             string finalInfoPath = Path.Combine(saveDir, "SaveGameInfo");

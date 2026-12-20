@@ -2,6 +2,7 @@
 
 using System;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -31,15 +32,10 @@ namespace ValleyRain
 
         public static string? Download(bool force, out string message)
         {
+            string? temp = null;
             try
             {
                 string target = ResolveTargetPath();
-
-                if (File.Exists(target) && !force)
-                {
-                    message = $"frpc 已存在：{target}（使用 frp download --force 重新下载）。";
-                    return target;
-                }
 
                 (string url, string hash, long size, string version)? client = ResolveClient();
                 if (client == null)
@@ -49,34 +45,73 @@ namespace ValleyRain
                 }
 
                 var info = client.Value;
-                message = $"正在下载樱花 frpc {info.version}（约 {info.size / 1024 / 1024.0:F1} MB）…";
-                Log.Info("Frp", message);
-
-                byte[] bytes = Http.GetByteArrayAsync(info.url).GetAwaiter().GetResult();
-                if (bytes.Length == 0)
+                if (string.IsNullOrWhiteSpace(info.hash) ||
+                    info.hash.Length != 32 ||
+                    !info.hash.All(Uri.IsHexDigit))
                 {
-                    message = "下载到的 frpc 是空文件。";
+                    message = "樱花 FRP 接口未提供有效的 MD5 校验值，已拒绝下载未校验的 frpc。";
+                    Log.Warn("Frp", message);
+                    return null;
+                }
+                if (!Uri.TryCreate(info.url, UriKind.Absolute, out Uri? uri) ||
+                    !uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                    !IsTrustedHost(uri.Host))
+                {
+                    message = $"樱花 FRP 客户端下载地址不可信：{info.url}";
+                    Log.Warn("Frp", message);
                     return null;
                 }
 
-                if (!string.IsNullOrWhiteSpace(info.hash))
+                if (File.Exists(target) && !force)
                 {
-                    string actual = Convert.ToHexString(MD5.HashData(bytes)).ToLowerInvariant();
-                    if (!string.Equals(actual, info.hash, StringComparison.OrdinalIgnoreCase))
+                    string existingHash;
+                    using (FileStream stream = File.OpenRead(target))
+                        existingHash = Convert.ToHexString(MD5.HashData(stream)).ToLowerInvariant();
+                    if (string.Equals(existingHash, info.hash, StringComparison.OrdinalIgnoreCase))
                     {
-                        message = $"frpc 校验失败：官方 MD5 为 {info.hash}，实际为 {actual}。已放弃本次下载。";
-                        Log.Warn("Frp", message);
-                        return null;
+                        message = $"frpc 已存在且校验通过：{target}（使用 frp download --force 重新下载）。";
+                        return target;
                     }
+                    Log.Warn("Frp", $"已有 frpc 校验不匹配（{existingHash} != {info.hash}），将重新下载。");
                 }
+
+                message = $"正在下载樱花 frpc {info.version}（约 {info.size / 1024 / 1024.0:F1} MB）…";
+                Log.Info("Frp", message);
 
                 string? directory = Path.GetDirectoryName(target);
                 if (!string.IsNullOrEmpty(directory))
                     Directory.CreateDirectory(directory);
 
-                string temp = target + ".tmp";
-                File.WriteAllBytes(temp, bytes);
+                temp = target + ".tmp-" + Guid.NewGuid().ToString("N");
+                long total = HttpDownloader.DownloadToFile(
+                    new[] { info.url },
+                    temp,
+                    new DownloadOptions { MaxBytes = 512L * 1024 * 1024, Parallelism = 4 },
+                    out _);
+                if (total == 0)
+                {
+                    message = "下载到的 frpc 是空文件。";
+                    return null;
+                }
+                if (info.size > 0 && total != info.size)
+                {
+                    message = $"frpc 下载大小不符：期望 {info.size} 字节，实际 {total} 字节。";
+                    Log.Warn("Frp", message);
+                    return null;
+                }
+
+                string actual;
+                using (FileStream stream = File.OpenRead(temp))
+                    actual = Convert.ToHexString(MD5.HashData(stream)).ToLowerInvariant();
+                if (!string.Equals(actual, info.hash, StringComparison.OrdinalIgnoreCase))
+                {
+                    message = $"frpc 校验失败：官方 MD5 为 {info.hash}，实际为 {actual}。已放弃本次下载。";
+                    Log.Warn("Frp", message);
+                    return null;
+                }
+
                 File.Move(temp, target, overwrite: true);
+                temp = null;
 
                 message = $"樱花 frpc {info.version} 已就绪（MD5 校验通过）：{target}";
                 Log.Info("Frp", message);
@@ -88,6 +123,31 @@ namespace ValleyRain
                 Log.Warn("Frp", message);
                 return null;
             }
+            finally
+            {
+                if (temp != null)
+                {
+                    try
+                    {
+                        if (File.Exists(temp))
+                            File.Delete(temp);
+                    }
+                    catch
+                    {
+                        // Temp files are best-effort.
+                    }
+                }
+            }
+        }
+
+        private static bool IsTrustedHost(string host)
+        {
+            return host.Equals("natfrp.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".natfrp.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("natfrp.com.cn", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".natfrp.com.cn", StringComparison.OrdinalIgnoreCase) ||
+                   host.Equals("sakurafrp.com", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".sakurafrp.com", StringComparison.OrdinalIgnoreCase);
         }
 
         private static string ResolveTargetPath()
@@ -97,9 +157,7 @@ namespace ValleyRain
                 ? config.ExecutablePath
                 : Path.Combine("frp", "frpc.exe");
 
-            return Path.IsPathRooted(path)
-                ? Path.GetFullPath(path)
-                : Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, path));
+            return InstanceContext.ResolveShared(path);
         }
 
         private static (string url, string hash, long size, string version)? ResolveClient()

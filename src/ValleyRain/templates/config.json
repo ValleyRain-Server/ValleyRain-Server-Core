@@ -1,0 +1,163 @@
+{
+  "Network": {
+    "Port": 24642,
+    "MaxConnections": 16,
+    "ConnectionTimeoutSeconds": 30,
+    "PingIntervalSeconds": 5,
+    "MaximumTransmissionUnit": 1200,
+    "BandwidthWarnKBps": 0
+  },
+  "World": {
+    "FarmType": 0,
+    "FarmName": "HeadlessFarm",
+    "HostName": "Host",
+    "Seed": 0,
+    "StartingCabins": 4,
+    "CabinsSeparate": false,
+    "MaxFarmhands": 4,
+    "StarterParsnipSeeds": 15,
+    "BundleType": "Default",
+    "BuildingPermission": "On"
+  },
+  "Simulation": {
+    "MillisecondsPerTenMinutes": 7000,
+    "PassoutGraceMilliseconds": 10000,
+    "PassoutKickTimeoutMilliseconds": 15000,
+    "JoinTimeoutSeconds": 120,
+    "PeerSilenceTimeoutSeconds": 120,
+    "StaleSessionReclaimMilliseconds": 15000,
+    "AsyncSave": false,
+    "AutosaveMinutes": 0
+  },
+  "Paths": {
+    "ContentPath": "",
+    "SavesDirectory": "saves",
+    "WorldSave": "",
+    "NextWorldSave": "",
+    "AskForWorldOnStartup": true
+  },
+  "Logging": {
+    "MinimumLevel": "Info",
+    "File": true,
+    "Directory": "logs",
+    "KeepDays": 7,
+    "Audit": true
+  },
+  "Host": {
+    "AutoSleep": "players",
+    "SleepTime": 2400,
+    "WelcomeMessage": "欢迎 {player} 来到 {farm}！",
+    "Motd": "",
+    "AnnounceJoinLeave": true
+  },
+  "Plugins": {
+    "Enabled": true,
+    "RequireExplicitPermissions": false,
+    "AutoReload": false,
+    "DevelopmentMode": false,
+    "CascadeReload": true,
+    "AutoDisableOnError": true,
+    "ErrorWindowSeconds": 60,
+    "ErrorThreshold": 20,
+    "RequireTrustedPackage": false,
+    "RequireSignedPackages": false,
+    "SigningPublicKey": "",
+    "TrustedSha256": [],
+    "CommandsPerMinute": 0,
+    "ChatsPerMinute": 0,
+    "Profiling": true,
+    "SlowOperationMs": 50,
+    "SlowAlertEnabled": true,
+    "SlowAlertCount": 5,
+    "SlowAlertWindowSeconds": 60,
+    "ResourceQuotaEnabled": false,
+    "CpuQuotaMsPerSecond": 400,
+    "AllocationQuotaMbPerMinute": 256,
+    "QuotaWindowSeconds": 60,
+    "QuotaConsecutiveWindows": 3,
+    "QuotaAutoDisable": false,
+    "Directory": "plugins",
+    "Disabled": []
+  },
+  "Smapi": {
+    "Enabled": true,
+    "Directory": "mods",
+    "LogNetworkTraffic": false,
+    "ParanoidWarnings": false,
+    "ContentPipeline": true
+  },
+  "ModMarket": {
+    "Enabled": true,
+    "NexusApiKey": "",
+    "CurseForgeApiKey": "",
+    "UpdateCheckHours": 6,
+    "MaxDownloadMB": 200,
+    "TrashDirectory": ".trash",
+    "CatalogSource": "github",
+    "CatalogGithubUrl": "https://raw.githubusercontent.com/Server-Core-Mananger/ValleyRain-Server-Core/market-mods/catalog.json",
+    "CatalogGiteeUrl": "",
+    "NexusCatalogGithubUrl": "https://raw.githubusercontent.com/Server-Core-Mananger/ValleyRain-Server-Core/market-mods/nexus-catalog.json",
+    "NexusCatalogGiteeUrl": ""
+  },
+  "Console": {
+    "Tui": true
+  },
+  "Backup": {
+    "Enabled": false,
+    "OnStartup": true,
+    "IntervalMinutes": 0,
+    "AutoOnOvernight": true,
+    "AutoOnShutdown": true,
+    "Keep": 7,
+    "Directory": "backups"
+  },
+  "Access": {
+    "WhitelistEnabled": false,
+    "Whitelist": [],
+    "AfkTimeoutMinutes": 0,
+    "AfkKickMessage": "你已挂机太久，已被服务器移出。"
+  },
+  "Remote": {
+    "Enabled": true,
+    "BindAddress": "127.0.0.1",
+    "Port": 24647,
+    "Token": ""
+  },
+  "Diagnostics": {
+    "SlowTickMs": 50,
+    "SummarySeconds": 60,
+    "TickBudgetMs": 12,
+    "DegradeUnderLoad": true,
+    "PluginHandlerWarnMs": 500,
+    "PluginHandlerTripCount": 10
+  },
+  "Maintenance": {
+    "Enabled": false,
+    "DailyRestartTime": "0400",
+    "WarnMinutes": 10
+  },
+  "Update": {
+    "Enabled": false,
+    "Repository": "",
+    "Source": "auto",
+    "CheckOnStartup": true
+  },
+  "Frp": {
+    "Enabled": false,
+    "ExecutablePath": "",
+    "ConfigPath": "frp/frpc.toml",
+    "AutoStart": false,
+    "RestartOnExit": true,
+    "RestartDelaySeconds": 5,
+    "LocalAddress": "127.0.0.1",
+    "LocalPort": 0,
+    "TunnelType": "udp",
+    "RemotePort": 0,
+    "NodeHost": "",
+    "NodePort": 7000,
+    "Token": "",
+    "SakuraAccessKey": "",
+    "SakuraTunnelId": 0,
+    "DetectLoopback": true
+  }
+}

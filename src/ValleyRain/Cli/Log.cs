@@ -246,7 +246,7 @@ namespace ValleyRain.Cli
         private static string ResolveLogDirectory(string? directory)
         {
             string dir = string.IsNullOrWhiteSpace(directory) ? "logs" : directory.Trim();
-            return Path.IsPathRooted(dir) ? dir : Path.Combine(AppContext.BaseDirectory, dir);
+            return Path.IsPathRooted(dir) ? Path.GetFullPath(dir) : InstanceContext.Resolve(dir);
         }
 
         private static void AppendToFile(DateTime now, LogLevel level, string category, string body)

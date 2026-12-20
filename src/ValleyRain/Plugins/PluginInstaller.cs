@@ -45,35 +45,16 @@ namespace ValleyRain
             string target = Path.Combine(Path.GetTempPath(), "vrs-plugin-" + Guid.NewGuid().ToString("N") + ".vsp");
             try
             {
-                using HttpResponseMessage response = Client
-                    .GetAsync(url, HttpCompletionOption.ResponseHeadersRead)
-                    .GetAwaiter()
-                    .GetResult();
-                if (!response.IsSuccessStatusCode)
-                    return $"下载失败：HTTP {(int)response.StatusCode} {response.ReasonPhrase}";
-
-                long? length = response.Content.Headers.ContentLength;
-                if (length.HasValue && length.Value > MaxPackageBytes)
-                    return $"插件包过大（{length.Value / 1024 / 1024} MB），上限 50 MB。";
-
-                using Stream input = response.Content.ReadAsStream();
-                using (var output = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None))
-                {
-                    var buffer = new byte[81920];
-                    long total = 0;
-                    int read;
-                    while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                HttpDownloader.DownloadToFile(
+                    new[] { url },
+                    target,
+                    new DownloadOptions
                     {
-                        total += read;
-                        if (total > MaxPackageBytes)
-                        {
-                            output.Dispose();
-                            TryDelete(target);
-                            return "插件包过大（上限 50 MB）。";
-                        }
-                        output.Write(buffer, 0, read);
-                    }
-                }
+                        MaxBytes = MaxPackageBytes,
+                        Parallelism = 4,
+                        Timeout = TimeSpan.FromSeconds(30)
+                    },
+                    out _);
 
                 string? error = Validate(target);
                 if (error != null)
@@ -101,10 +82,16 @@ namespace ValleyRain
                 tempPath = target;
                 return null;
             }
-            catch (TaskCanceledException)
+            catch (Exception ex) when (ex is TaskCanceledException || ex.Message.Contains("超时", StringComparison.Ordinal))
             {
                 TryDelete(target);
                 return "下载超时（30 秒）。";
+            }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("过大", StringComparison.Ordinal) ||
+                                                      ex.Message.Contains("上限", StringComparison.Ordinal))
+            {
+                TryDelete(target);
+                return "插件包过大（上限 50 MB）。";
             }
             catch (Exception ex)
             {

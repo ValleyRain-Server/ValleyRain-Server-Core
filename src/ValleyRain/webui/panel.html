@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>谷雨端 · 多实例面板</title>
+  <meta name="color-scheme" content="dark light">
+  <link rel="stylesheet" href="assets/ui.css">
+  <link rel="stylesheet" href="assets/panel.css">
+</head>
+<body>
+  <div id="app" class="panel-shell" hidden>
+    <header class="panel-header">
+      <div class="panel-brand">
+        <div>
+          <h1>ValleyRain 多实例面板</h1>
+          <div class="panel-sub" id="panel-sub">管理本机所有服务端实例</div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <span class="conn" id="conn-state">
+          <span class="status-dot" id="conn-dot"></span>
+          <span id="conn-text">连接中…</span>
+        </span>
+        <span class="pill" id="version-pill">ValleyRain</span>
+        <button class="btn ghost" id="about-btn">关于</button>
+        <button class="btn" id="refresh-btn">刷新</button>
+        <button class="btn primary" id="create-btn">新建实例</button>
+      </div>
+    </header>
+
+    <main>
+      <div id="instances" class="instance-grid"></div>
+      <div id="empty-state" class="empty panel-empty" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="4" width="18" height="7" rx="2"/>
+          <rect x="3" y="13" width="18" height="7" rx="2"/>
+          <path d="M7 7.5h.01M7 16.5h.01"/>
+        </svg>
+        <div>还没有服务端实例</div>
+        <div class="panel-empty-sub">点击右上角「新建实例」创建一个新的谷雨端实例，或把已有服务端目录复制到 instances/ 下。</div>
+      </div>
+    </main>
+  </div>
+
+  <!-- login -->
+  <div class="login" id="login" hidden>
+    <form class="login-card" id="login-form" autocomplete="off">
+      <h1>谷雨端多实例面板</h1>
+      <p class="login-sub">输入 <code>panel.json</code> 中的 <code>Token</code> 访问面板。未设置 Token 时仅允许本机访问。</p>
+      <label class="field">
+        <span class="label">面板令牌</span>
+        <input class="input" id="token-input" type="password" placeholder="Panel Token（可留空）" autocomplete="off">
+      </label>
+      <button class="btn primary wide" type="submit">进入面板</button>
+      <p class="login-hint" id="login-hint"></p>
+    </form>
+  </div>
+
+  <!-- create dialog -->
+  <dialog class="dialog" id="create-dialog">
+    <form class="dialog-inner" id="create-form" autocomplete="off">
+      <h3>新建实例</h3>
+      <div class="dialog-body stack">
+        <label class="field">
+          <span class="label">实例名称</span>
+          <input class="input" id="create-name" maxlength="60" placeholder="例如：好友服 / 测试服" required>
+        </label>
+        <label class="field">
+          <span class="label">实例 ID（可选，仅字母数字短横线下划线）</span>
+          <input class="input" id="create-id" maxlength="32" placeholder="留空则按名称自动生成">
+        </label>
+        <label class="field">
+          <span class="label">复制现有实例（可选）</span>
+          <select class="select" id="create-clone">
+            <option value="">不复制，创建全新实例</option>
+          </select>
+        </label>
+        <p class="panel-hint">新实例会自动分配独立的游戏 UDP 端口与 WebUI 端口，数据、mod、插件、存档与日志都隔离在 <code>instances/&lt;id&gt;/</code> 下，Content 与 webui 共用程序目录。</p>
+        <p class="login-hint" id="create-error"></p>
+      </div>
+      <div class="dialog-actions">
+        <button class="btn" type="button" id="create-cancel">取消</button>
+        <button class="btn primary" type="submit" id="create-submit">创建实例</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- logs dialog -->
+  <dialog class="dialog panel-logs-dialog" id="logs-dialog">
+    <div class="dialog-inner">
+      <div class="logs-head">
+        <div>
+          <h3 id="logs-title">实例日志</h3>
+          <div class="panel-sub" id="logs-file"></div>
+        </div>
+        <div class="logs-actions">
+          <button class="btn sm" id="logs-refresh">刷新</button>
+          <button class="btn sm" id="logs-close">关闭</button>
+        </div>
+      </div>
+      <pre class="pre logs-pre" id="logs-content">加载中…</pre>
+    </div>
+  </dialog>
+
+  <!-- text editor dialog -->
+  <dialog class="dialog" id="edit-dialog">
+    <form class="dialog-inner" id="edit-form" autocomplete="off">
+      <h3>文本编辑器</h3>
+      <div class="dialog-body stack">
+        <p class="panel-hint" id="edit-instance-label"></p>
+        <label class="field">
+          <span class="label">实例内文件路径</span>
+          <input class="input" id="edit-path" value="config.json" placeholder="例如 config.json / plugins/xxx/config.json">
+        </label>
+        <p class="panel-hint">将在运行 ValleyRain 的 Windows 机器上打开内置 Textm 精简版图形窗口；可在编辑器内按 Ctrl+O 浏览实例目录的其他文件。</p>
+        <p class="login-hint" id="edit-error"></p>
+      </div>
+      <div class="dialog-actions">
+        <button class="btn" type="button" id="edit-cancel">取消</button>
+        <button class="btn primary" type="submit" id="edit-submit">打开编辑器</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- about dialog -->
+  <dialog class="dialog" id="about-dialog">
+    <div class="dialog-inner">
+      <h3>关于 ValleyRain</h3>
+      <div class="dialog-body panel-about">
+        <div class="panel-about-version" id="about-version">谷雨端服务端</div>
+        <div class="panel-about-lines">
+          <p>作者：mmm</p>
+          <p>QQ群：1137018602</p>
+          <p>鸣谢：@安然的岛不叫安然 @尤希娅 (ᐡ⦁⩊⦁⸝⸝ᐡ ) @氵</p>
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button class="btn" type="button" id="about-close">关闭</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- confirm dialog -->
+  <dialog class="dialog" id="confirm-dialog">
+    <div class="dialog-inner">
+      <h3 id="confirm-title">确认操作</h3>
+      <div class="dialog-body" id="confirm-body"></div>
+      <div class="dialog-actions">
+        <button class="btn" type="button" id="confirm-cancel">取消</button>
+        <button class="btn danger" type="button" id="confirm-ok">确认</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+  <script type="module" src="assets/panel.js"></script>
+</body>
+</html>

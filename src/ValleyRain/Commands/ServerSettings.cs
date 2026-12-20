@@ -87,6 +87,16 @@ namespace ValleyRain
 
         private static readonly List<ServerSetting> settings = Build();
 
+        [ThreadStatic]
+        private static bool suppressSideEffects;
+
+        /// <summary>Skips hot side effects when settings are edited by the panel's offline WebUI.</summary>
+        internal static bool SuppressSideEffects
+        {
+            get => suppressSideEffects;
+            set => suppressSideEffects = value;
+        }
+
         public static IReadOnlyList<ServerSetting> All => settings;
 
         public static ServerSetting? Find(string key) =>
@@ -136,6 +146,9 @@ namespace ValleyRain
                 return $"无法写入 config.json，{setting.Key} 未修改（详见日志）。";
             }
 
+            if (SuppressSideEffects)
+                return null;
+
             // Persist first, then apply runtime side effects so a save failure cannot leave
             // the running server and the file disagreeing.
             ApplySideEffects(setting, value);
@@ -184,6 +197,13 @@ namespace ValleyRain
 
         // ---------------------------------------------------------------- validation
 
+        private static bool IsValidBindAddress(string value)
+        {
+            if (value is "*" or "+" or "localhost")
+                return true;
+            return System.Net.IPAddress.TryParse(value.Trim('[', ']'), out _);
+        }
+
         private static string? Normalize(ServerSetting setting, string raw, out string value)
         {
             value = (raw ?? "").Trim();
@@ -195,6 +215,8 @@ namespace ValleyRain
                         return $"{setting.Key} 不能为空。";
                     if (value.Length > 0 && IsPathKey(setting.Key) && !PathRootExists(value))
                         return $"{setting.Key} 所在的磁盘或位置不存在：{value}";
+                    if (setting.Key == "Remote.BindAddress" && value.Length > 0 && !IsValidBindAddress(value))
+                        return "Remote.BindAddress 只能是 IP 地址（如 127.0.0.1 / 0.0.0.0）或 *、+、localhost。";
                     return null;
 
                 case SettingKind.Integer:

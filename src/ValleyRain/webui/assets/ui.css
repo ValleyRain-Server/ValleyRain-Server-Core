@@ -3,14 +3,14 @@
 
 @font-face {
   font-family: Geist;
-  src: url('/assets/fonts/Geist-latin-wght.woff2') format('woff2');
+  src: url('fonts/Geist-latin-wght.woff2') format('woff2');
   font-style: normal;
   font-weight: 100 900;
   font-display: swap;
 }
 @font-face {
   font-family: 'Geist Mono';
-  src: url('/assets/fonts/GeistMono-latin-wght.woff2') format('woff2');
+  src: url('fonts/GeistMono-latin-wght.woff2') format('woff2');
   font-style: normal;
   font-weight: 100 900;
   font-display: swap;
@@ -110,10 +110,6 @@ code { font-family: var(--f-mono); font-size: .92em; background: var(--c-surface
   transition: transform .35s var(--ease);
 }
 .side-brand { display: flex; align-items: center; gap: 10px; padding: 6px 8px 14px; }
-.brand-mark { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 10px; background: var(--c-surface-2); color: var(--c-fg); }
-.brand-mark svg { width: 20px; height: 20px; }
-.brand-mark.large { width: 46px; height: 46px; border-radius: 14px; margin: 0 auto; }
-.brand-mark.large svg { width: 26px; height: 26px; }
 .brand-text { display: flex; flex-direction: column; font-weight: 620; letter-spacing: -.02em; line-height: 1.15; }
 .brand-text small { font-weight: 400; font-size: 10.5px; color: var(--c-fg-3); letter-spacing: .04em; text-transform: uppercase; }
 
@@ -195,6 +191,7 @@ code { font-family: var(--f-mono); font-size: .92em; background: var(--c-surface
 .btn.wide { width: 100%; }
 .btn svg { width: 16px; height: 16px; }
 .btn.is-busy { opacity: .6; pointer-events: none; }
+#back-to-panel { text-decoration: none; }
 
 .pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border: 1px solid var(--c-line); border-radius: var(--r-pill); font-size: 12px; color: var(--c-fg-2); }
 .badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: var(--r-pill); font-size: 11px; font-weight: 500; border: 1px solid var(--c-line); color: var(--c-fg-2); }
@@ -248,6 +245,15 @@ code { font-family: var(--f-mono); font-size: .92em; background: var(--c-surface
 .cols-3 { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
 
 .card { background: var(--c-surface); border: 1px solid var(--c-line); border-radius: var(--r-md); padding: 18px 20px; }
+.about-card { display: flex; flex-direction: column; gap: 22px; max-width: 720px; }
+.about-brand { display: flex; align-items: center; gap: 14px; }
+.about-title { font-size: 20px; font-weight: 640; letter-spacing: -.03em; }
+.about-sub { margin-top: 2px; font-size: 12.5px; color: var(--c-fg-3); }
+.about-lines { display: flex; flex-direction: column; gap: 10px; padding-top: 16px; border-top: 1px solid var(--c-line); font-size: 14px; }
+.about-lines p { margin: 0; }
+.editor-card { display: flex; flex-direction: column; gap: 14px; max-width: 860px; }
+.editor-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.editor-row .input { flex: 1; min-width: 240px; font-family: var(--f-mono); font-size: 12.5px; }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
 .card-title { font-size: 13px; font-weight: 600; letter-spacing: -.01em; }
 .card-sub { font-size: 11.5px; color: var(--c-fg-3); }

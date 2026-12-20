@@ -32,27 +32,31 @@ namespace ValleyRain
             }
 
             DateTime now = DateTime.Now;
-            if (_nextRestart == DateTime.MinValue ||
-                _nextRestart <= now ||
-                !string.Equals(_configuredTime, text, StringComparison.Ordinal))
+            bool timeChanged = !string.Equals(_configuredTime, text, StringComparison.Ordinal);
+            if (timeChanged || _nextRestart == DateTime.MinValue)
             {
                 _configuredTime = text;
                 _lastWarnMinute = -1;
                 _nextRestart = NextOccurrence(now, hour, minute);
             }
 
-            double minutesLeft = (_nextRestart - now).TotalMinutes;
-            if (minutesLeft <= 0)
+            // Check the scheduled time before rolling the schedule forward; the old order
+            // replaced _nextRestart with tomorrow and made the restart branch unreachable.
+            if (_nextRestart <= now)
             {
-                if (_restarting)
-                    return;
-
-                _restarting = true;
-                Log.Info("Maintenance", "到达定时维护时间，正在重启服务器。");
-                ServerChat.Broadcast("服务器即将重启进行维护，请稍后重新加入。");
-                Program.RequestRestart("定时维护");
+                if (!_restarting)
+                {
+                    _restarting = true;
+                    Log.Info("Maintenance", "到达定时维护时间，正在重启服务器。");
+                    ServerChat.Broadcast("服务器即将重启进行维护，请稍后重新加入。");
+                    Program.RequestRestart("定时维护");
+                }
+                _nextRestart = NextOccurrence(now, hour, minute);
+                _lastWarnMinute = -1;
                 return;
             }
+
+            double minutesLeft = (_nextRestart - now).TotalMinutes;
 
             int warnMinutes = Math.Clamp(config.WarnMinutes, 0, 1440);
             if (warnMinutes <= 0 || minutesLeft > warnMinutes)

@@ -51,6 +51,12 @@ namespace ValleyRain
                     return;
                 }
 
+                if (!IsPost(request) && PostOnlyApiPaths.Contains(path))
+                {
+                    WriteJson(context.Response, 405, new { ok = false, error = "method not allowed" });
+                    return;
+                }
+
                 if (IsPost(request))
                 {
                     string queryKeys = string.Join(",", request.QueryString.AllKeys.Where(key => key != null));
@@ -136,6 +142,14 @@ namespace ValleyRain
 
                 case "/api/access/mute":
                     HandleMute(context);
+                    return;
+
+                case "/api/editor/open":
+                    HandleEditorOpen(context);
+                    return;
+
+                case "/api/editor/files":
+                    HandleEditorFiles(context);
                     return;
 
                 case "/api/config":
@@ -248,6 +262,10 @@ namespace ValleyRain
                     HandleModMarketInstallUrl(context);
                     return;
 
+                case "/api/mods/market/nexus/browser":
+                    HandleModMarketNexusBrowser(context);
+                    return;
+
                 case "/api/mods/market/update":
                     HandleModMarketUpdate(context);
                     return;
@@ -340,6 +358,37 @@ namespace ValleyRain
 
         private static bool IsPost(HttpListenerRequest request) =>
             string.Equals(request.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>State-changing API paths that must never be triggered by a simple GET.</summary>
+        private static readonly HashSet<string> PostOnlyApiPaths = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "/api/config/import",
+            "/api/config/reset",
+            "/api/backups/create",
+            "/api/backups/verify",
+            "/api/backups/restore",
+            "/api/backups/upload",
+            "/api/storage/cleanup",
+            "/api/frp/action",
+            "/api/frp/sakura",
+            "/api/frp/sakura/create",
+            "/api/plugins/action",
+            "/api/plugins/upload",
+            "/api/plugins/web/action",
+            "/api/mods/market/install",
+            "/api/mods/market/install-nxm",
+            "/api/mods/market/install-url",
+            "/api/mods/market/update",
+            "/api/mods/market/remove",
+            "/api/mods/market/sync",
+            "/api/mods/market/disable",
+            "/api/mods/market/enable",
+            "/api/mods/market/nexus/browser",
+            "/api/command",
+            "/api/server/action",
+            "/api/world/action",
+            "/api/editor/open"
+        };
 
         private sealed class AuthFailureState
         {
@@ -700,7 +749,7 @@ namespace ValleyRain
                 using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
                            FileShare.ReadWrite | FileShare.Delete))
                 {
-                    var buffer = new byte[64 * 1024];
+                    var buffer = new byte[256 * 1024];
                     long remaining = info.Length;
                     while (remaining > 0)
                     {
@@ -1168,7 +1217,7 @@ namespace ValleyRain
                 context.Response.ContentLength64 = info.Length;
                 using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
                            FileShare.ReadWrite | FileShare.Delete))
-                    stream.CopyTo(context.Response.OutputStream);
+                    HttpDownloader.CopyStream(stream, context.Response.OutputStream);
                 context.Response.Close();
             }
             catch (Exception ex)
@@ -1202,20 +1251,8 @@ namespace ValleyRain
 
             try
             {
-                long total = 0;
-                var buffer = new byte[64 * 1024];
-                using (Stream input = context.Request.InputStream)
-                using (FileStream output = File.Create(tempPath))
-                {
-                    int read;
-                    while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
-                    {
-                        total += read;
-                        if (total > maxBytes)
-                            throw new InvalidOperationException("备份文件超过 512MB");
-                        output.Write(buffer, 0, read);
-                    }
-                }
+                long total = HttpDownloader.CopyToFile(
+                    context.Request.InputStream, tempPath, maxBytes, "备份文件超过 512MB");
 
                 if (total == 0)
                 {
@@ -2082,6 +2119,7 @@ namespace ValleyRain
         private static void HandleModMarketStatus(HttpListenerContext context)
         {
             ModMarketStatus status = SmapiModMarket.GetStatus();
+            bool nexusBrowserAvailable = NexusWebBrowser.IsRuntimeAvailable(out string nexusBrowserVersion);
             WriteJson(context.Response, 200, new
             {
                 ok = true,
@@ -2098,6 +2136,12 @@ namespace ValleyRain
                     curseForge = status.CurseForgeConfigured,
                     nexusBuiltIn = status.NexusKeyBuiltIn,
                     curseForgeBuiltIn = status.CurseForgeKeyBuiltIn
+                },
+                nexusBrowser = new
+                {
+                    available = nexusBrowserAvailable,
+                    version = nexusBrowserVersion,
+                    open = NexusWebBrowser.Instance.IsWindowOpen
                 },
                 updateCheckHours = status.UpdateCheckHours,
                 lastCheckUtc = status.LastCheckUtc,
@@ -2298,6 +2342,29 @@ namespace ValleyRain
             }
         }
 
+        private static void HandleEditorFiles(HttpListenerContext context)
+        {
+            List<string> files = TextEditorLauncher.ListEditableFiles(InstanceContext.Root);
+            WriteJson(context.Response, 200, new { ok = true, files, defaultPath = "config.json" });
+        }
+
+        private static void HandleEditorOpen(HttpListenerContext context)
+        {
+            if (!IsPost(context.Request))
+            {
+                WriteJson(context.Response, 405, new { ok = false, error = "method not allowed" });
+                return;
+            }
+
+            JsonElement body = ReadJsonBody(context.Request);
+            string path = GetString(body, "path");
+            if (string.IsNullOrWhiteSpace(path))
+                path = GetString(body, "file");
+
+            bool ok = TextEditorLauncher.OpenGui(InstanceContext.Root, path, out string message);
+            WriteJson(context.Response, 200, new { ok, message, editor = "textm" });
+        }
+
         private static void HandleModMarketInstallUrl(HttpListenerContext context)
         {
             JsonElement body = ReadJsonBody(context.Request);
@@ -2314,6 +2381,82 @@ namespace ValleyRain
             {
                 WriteJson(context.Response, 500, new { ok = false, error = ex.Message });
             }
+        }
+
+        private static void HandleModMarketNexusBrowser(HttpListenerContext context)
+        {
+            JsonElement body = ReadJsonBody(context.Request);
+            string action = GetString(body, "action").Trim().ToLowerInvariant();
+            string modId = GetString(body, "modId").Trim();
+
+            bool available = NexusWebBrowser.IsRuntimeAvailable(out string runtimeVersion);
+            if (!available)
+            {
+                WriteJson(context.Response, 200, new
+                {
+                    ok = false,
+                    available = false,
+                    runtimeVersion = "",
+                    open = false,
+                    message = "未检测到 Microsoft Edge WebView2 Runtime：请先安装 WebView2 Runtime（Windows 10/11 通常已自带；Server Core 需单独安装），或继续使用 NXM / 签名直链安装。"
+                });
+                return;
+            }
+
+            if (action is "close" or "hide")
+            {
+                NexusWebBrowser.Instance.CloseWindow();
+                WriteJson(context.Response, 200, new
+                {
+                    ok = true,
+                    available = true,
+                    runtimeVersion,
+                    open = false,
+                    message = "已关闭 Nexus 浏览器窗口。"
+                });
+                return;
+            }
+
+            if (action.Length == 0 || action is "open" or "show")
+            {
+                try
+                {
+                    string url = NexusWebBrowser.Instance
+                        .OpenLoginWindowAsync(modId.Length > 0 ? modId : null, null)
+                        .GetAwaiter()
+                        .GetResult();
+                    WriteJson(context.Response, 200, new
+                    {
+                        ok = true,
+                        available = true,
+                        runtimeVersion,
+                        open = true,
+                        url,
+                        message = "已打开 Nexus 浏览器窗口，请在窗口中登录 N 网；登录状态会保留在 data/nexus-browser。"
+                    });
+                }
+                catch (Exception ex)
+                {
+                    WriteJson(context.Response, 200, new
+                    {
+                        ok = false,
+                        available = true,
+                        runtimeVersion,
+                        open = NexusWebBrowser.Instance.IsWindowOpen,
+                        message = ex.Message
+                    });
+                }
+                return;
+            }
+
+            WriteJson(context.Response, 200, new
+            {
+                ok = false,
+                available = true,
+                runtimeVersion,
+                open = NexusWebBrowser.Instance.IsWindowOpen,
+                message = $"未知操作 '{action}'。"
+            });
         }
 
         private static void HandleModMarketUpdate(HttpListenerContext context)
@@ -2807,20 +2950,7 @@ namespace ValleyRain
             string temp = Path.Combine(Path.GetTempPath(), "vr-plugin-" + Guid.NewGuid().ToString("N") + extension);
             try
             {
-                long total = 0;
-                var buffer = new byte[64 * 1024];
-                using (Stream input = context.Request.InputStream)
-                using (FileStream output = File.Create(temp))
-                {
-                    int read;
-                    while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
-                    {
-                        total += read;
-                        if (total > maxBytes)
-                            throw new InvalidOperationException("插件包超过 256MB");
-                        output.Write(buffer, 0, read);
-                    }
-                }
+                HttpDownloader.CopyToFile(context.Request.InputStream, temp, maxBytes, "插件包超过 256MB");
 
                 string? validation = PluginInstaller.Validate(temp);
                 if (validation != null)

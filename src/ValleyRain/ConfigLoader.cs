@@ -22,7 +22,7 @@ namespace ValleyRain
             WriteIndented = true
         };
 
-        public static string ConfigPath => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, FileName);
+        public static string ConfigPath => InstanceContext.Resolve(FileName);
 
         /// <summary>
         /// Values as they exist in config.json, before environment variables and command line
@@ -42,11 +42,39 @@ namespace ValleyRain
         }
 
         private static FileBaseline baseline = new();
+        private static readonly object saveSync = new();
         private static readonly System.Collections.Generic.HashSet<string> editedKeys =
             new(StringComparer.OrdinalIgnoreCase);
 
+        [ThreadStatic]
+        private static FileBaseline? scopedBaseline;
+
+        [ThreadStatic]
+        private static System.Collections.Generic.HashSet<string>? scopedEditedKeys;
+
+        private static FileBaseline ActiveBaseline => scopedBaseline ?? baseline;
+
+        private static System.Collections.Generic.HashSet<string> ActiveEditedKeys
+        {
+            get
+            {
+                if (InstanceContext.IsThreadScoped)
+                    return scopedEditedKeys ??= new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                return editedKeys;
+            }
+        }
+
         /// <summary>Marks a key as explicitly changed at runtime so <see cref="Save"/> persists it.</summary>
-        public static void MarkEdited(string key) => editedKeys.Add(key);
+        public static void MarkEdited(string key)
+        {
+            if (InstanceContext.IsThreadScoped)
+            {
+                ActiveEditedKeys.Add(key);
+                return;
+            }
+            lock (saveSync)
+                editedKeys.Add(key);
+        }
 
         public static ServerConfig Load(string[] args)
         {
@@ -63,9 +91,39 @@ namespace ValleyRain
             return config;
         }
 
+        /// <summary>
+        /// Loads <c>config.json</c> for tooling (the panel's offline WebUI) without touching the
+        /// process-wide log configuration or environment/CLI overrides.
+        /// </summary>
+        internal static ServerConfig LoadForTools()
+        {
+            ServerConfig config;
+            if (!File.Exists(ConfigPath))
+            {
+                config = new ServerConfig();
+            }
+            else
+            {
+                try
+                {
+                    config = JsonSerializer.Deserialize<ServerConfig>(File.ReadAllText(ConfigPath), ReadOptions)
+                             ?? new ServerConfig();
+                }
+                catch
+                {
+                    config = new ServerConfig();
+                }
+            }
+
+            CaptureBaseline(config);
+            Normalize(config);
+            Validate(config);
+            return config;
+        }
+
         private static void CaptureBaseline(ServerConfig config)
         {
-            baseline = new FileBaseline
+            var captured = new FileBaseline
             {
                 Port = config.Network?.Port ?? 24642,
                 ContentPath = config.Paths?.ContentPath ?? "",
@@ -75,6 +133,21 @@ namespace ValleyRain
                 FrpToken = config.Frp?.Token ?? "",
                 SakuraAccessKey = config.Frp?.SakuraAccessKey ?? ""
             };
+
+            if (InstanceContext.IsThreadScoped)
+            {
+                // Offline panel requests keep their own baseline/edited set per thread so two
+                // instances served concurrently cannot wipe each other's pending edits.
+                scopedEditedKeys = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                scopedBaseline = captured;
+                return;
+            }
+
+            lock (saveSync)
+            {
+                editedKeys.Clear();
+                baseline = captured;
+            }
         }
 
         /// <summary>Serializes the current config with secrets blanked, for export/download.</summary>
@@ -91,7 +164,13 @@ namespace ValleyRain
         }
 
         /// <summary>Imports config JSON, backs up the current file, and applies it at runtime.</summary>
-        public static bool ImportJson(string json, out string message)
+        public static bool ImportJson(string json, out string message, bool configureLogging = true)
+        {
+            lock (saveSync)
+                return ImportJsonCore(json, out message, configureLogging);
+        }
+
+        private static bool ImportJsonCore(string json, out string message, bool configureLogging)
         {
             message = "";
             try
@@ -126,10 +205,13 @@ namespace ValleyRain
                 }
 
                 CaptureBaseline(imported);
-                ApplyEnvironmentOverrides(imported);
+                if (configureLogging)
+                {
+                    ApplyEnvironmentOverrides(imported);
+                    Log.ConfigureFromConfig(imported.Logging.MinimumLevel);
+                    Log.ConfigureFile(imported.Logging.File, imported.Logging.Directory, imported.Logging.KeepDays);
+                }
                 ServerConfig.Current = imported;
-                Log.ConfigureFromConfig(imported.Logging.MinimumLevel);
-                Log.ConfigureFile(imported.Logging.File, imported.Logging.Directory, imported.Logging.KeepDays);
                 message = $"配置已导入，旧配置备份：{backupPath}";
                 return true;
             }
@@ -141,7 +223,13 @@ namespace ValleyRain
         }
 
         /// <summary>Restores built-in defaults (with a backup of the current file).</summary>
-        public static bool ResetToDefaults(out string message)
+        public static bool ResetToDefaults(out string message, bool configureLogging = true)
+        {
+            lock (saveSync)
+                return ResetToDefaultsCore(out message, configureLogging);
+        }
+
+        private static bool ResetToDefaultsCore(out string message, bool configureLogging)
         {
             message = "";
             try
@@ -157,8 +245,11 @@ namespace ValleyRain
 
                 CaptureBaseline(defaults);
                 ServerConfig.Current = defaults;
-                Log.ConfigureFromConfig(defaults.Logging.MinimumLevel);
-                Log.ConfigureFile(defaults.Logging.File, defaults.Logging.Directory, defaults.Logging.KeepDays);
+                if (configureLogging)
+                {
+                    Log.ConfigureFromConfig(defaults.Logging.MinimumLevel);
+                    Log.ConfigureFile(defaults.Logging.File, defaults.Logging.Directory, defaults.Logging.KeepDays);
+                }
                 message = $"已恢复默认配置，旧配置备份：{backupPath}";
                 return true;
             }
@@ -178,13 +269,21 @@ namespace ValleyRain
                 if (File.Exists(ConfigPath))
                     File.Copy(ConfigPath, backupPath, overwrite: true);
 
-                string tempPath = ConfigPath + ".tmp";
-                File.WriteAllText(tempPath, JsonSerializer.Serialize(config, WriteOptions));
-                if (File.Exists(ConfigPath))
-                    File.Replace(tempPath, ConfigPath, null, ignoreMetadataErrors: true);
-                else
-                    File.Move(tempPath, ConfigPath);
-                return true;
+                string tempPath = ConfigPath + ".tmp-" + Guid.NewGuid().ToString("N");
+                try
+                {
+                    File.WriteAllText(tempPath, JsonSerializer.Serialize(config, WriteOptions));
+                    if (File.Exists(ConfigPath))
+                        File.Replace(tempPath, ConfigPath, null, ignoreMetadataErrors: true);
+                    else
+                        File.Move(tempPath, ConfigPath);
+                    return true;
+                }
+                catch
+                {
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                    throw;
+                }
             }
             catch (Exception ex)
             {
@@ -195,82 +294,88 @@ namespace ValleyRain
 
         public static bool Save()
         {
-            ServerConfig config = ServerConfig.Current;
-
-            // Runtime overrides (environment / one-off command line flags) must not reach the file.
-            string contentPath = config.Paths.ContentPath;
-            string savesDirectory = config.Paths.SavesDirectory;
-            int port = config.Network.Port;
-            string remoteToken = config.Remote.Token;
-            string frpToken = config.Frp.Token;
-            string sakuraAccessKey = config.Frp.SakuraAccessKey;
-
-            if (!editedKeys.Contains("Paths.ContentPath"))
-                config.Paths.ContentPath = baseline.ContentPath;
-            if (!editedKeys.Contains("Paths.SavesDirectory"))
-                config.Paths.SavesDirectory = baseline.SavesDirectory;
-            if (!editedKeys.Contains("Network.Port"))
-                config.Network.Port = baseline.Port;
-            if (!editedKeys.Contains("Paths.WorldSave"))
-                config.Paths.WorldSave = baseline.WorldSave;
-            // Secrets supplied through environment variables must never be written to disk
-            // unless the operator explicitly changed them at runtime.
-            if (!editedKeys.Contains("Remote.Token"))
-                config.Remote.Token = baseline.RemoteToken;
-            if (!editedKeys.Contains("Frp.Token"))
-                config.Frp.Token = baseline.FrpToken;
-            if (!editedKeys.Contains("Frp.SakuraAccessKey"))
-                config.Frp.SakuraAccessKey = baseline.SakuraAccessKey;
-
-            try
+            lock (saveSync)
             {
-                // Write to a temporary file first so a crash or power loss cannot leave a
-                // truncated config.json behind. The previous file is kept as config.json.bak.
-                string json = JsonSerializer.Serialize(config, WriteOptions);
-                string tempPath = ConfigPath + ".tmp";
-                File.WriteAllText(tempPath, json);
-
-                if (File.Exists(ConfigPath))
+                ServerConfig config = ServerConfig.Current;
+                System.Collections.Generic.HashSet<string> edited = ActiveEditedKeys;
+                FileBaseline activeBaseline = ActiveBaseline;
+                string tempPath = "";
+                try
                 {
-                    string backupPath = ConfigPath + ".bak";
-                    try
+                    // Work on a copy so concurrent readers never observe temporarily reverted
+                    // runtime overrides while the file is being prepared.
+                    string currentJson = JsonSerializer.Serialize(config, WriteOptions);
+                    ServerConfig written = JsonSerializer.Deserialize<ServerConfig>(currentJson, ReadOptions) ?? config;
+                    Normalize(written);
+
+                    if (!edited.Contains("Paths.ContentPath"))
+                        written.Paths.ContentPath = activeBaseline.ContentPath;
+                    if (!edited.Contains("Paths.SavesDirectory"))
+                        written.Paths.SavesDirectory = activeBaseline.SavesDirectory;
+                    if (!edited.Contains("Network.Port"))
+                        written.Network.Port = activeBaseline.Port;
+                    if (!edited.Contains("Paths.WorldSave"))
+                        written.Paths.WorldSave = activeBaseline.WorldSave;
+                    // Secrets supplied through environment variables must never be written to disk
+                    // unless the operator explicitly changed them at runtime.
+                    if (!edited.Contains("Remote.Token"))
+                        written.Remote.Token = activeBaseline.RemoteToken;
+                    if (!edited.Contains("Frp.Token"))
+                        written.Frp.Token = activeBaseline.FrpToken;
+                    if (!edited.Contains("Frp.SakuraAccessKey"))
+                        written.Frp.SakuraAccessKey = activeBaseline.SakuraAccessKey;
+
+                    // Write to a unique temporary file first so a crash or a concurrent save cannot
+                    // leave a truncated config.json behind. The previous file is kept as .bak.
+                    string json = JsonSerializer.Serialize(written, WriteOptions);
+                    tempPath = ConfigPath + ".tmp-" + Guid.NewGuid().ToString("N");
+                    File.WriteAllText(tempPath, json);
+
+                    if (File.Exists(ConfigPath))
                     {
-                        File.Replace(tempPath, ConfigPath, backupPath, ignoreMetadataErrors: true);
+                        string backupPath = ConfigPath + ".bak";
+                        try
+                        {
+                            File.Replace(tempPath, ConfigPath, backupPath, ignoreMetadataErrors: true);
+                        }
+                        catch (Exception)
+                        {
+                            // File.Replace can fail across some filesystems; fall back to a copy+move.
+                            try { File.Copy(ConfigPath, backupPath, overwrite: true); } catch { }
+                            File.Move(tempPath, ConfigPath, overwrite: true);
+                        }
                     }
-                    catch (Exception)
+                    else
                     {
-                        // File.Replace can fail across some filesystems; fall back to a copy+move.
-                        try { File.Copy(ConfigPath, backupPath, overwrite: true); } catch { }
-                        File.Move(tempPath, ConfigPath, overwrite: true);
+                        File.Move(tempPath, ConfigPath);
                     }
-                }
-                else
-                {
-                    File.Move(tempPath, ConfigPath);
-                }
+                    tempPath = "";
 
-                baseline = new FileBaseline
+                    var updatedBaseline = new FileBaseline
+                    {
+                        Port = written.Network.Port,
+                        ContentPath = written.Paths.ContentPath,
+                        SavesDirectory = written.Paths.SavesDirectory,
+                        WorldSave = written.Paths.WorldSave,
+                        RemoteToken = written.Remote.Token,
+                        FrpToken = written.Frp.Token,
+                        SakuraAccessKey = written.Frp.SakuraAccessKey
+                    };
+                    if (InstanceContext.IsThreadScoped)
+                        scopedBaseline = updatedBaseline;
+                    else
+                        baseline = updatedBaseline;
+                    return true;
+                }
+                catch (Exception ex)
                 {
-                    Port = config.Network.Port,
-                    ContentPath = config.Paths.ContentPath,
-                    SavesDirectory = config.Paths.SavesDirectory,
-                    WorldSave = config.Paths.WorldSave
-                };
-                return true;
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("Config", $"Could not write {ConfigPath}: {ex.Message}");
-                return false;
-            }
-            finally
-            {
-                config.Paths.ContentPath = contentPath;
-                config.Paths.SavesDirectory = savesDirectory;
-                config.Network.Port = port;
-                config.Remote.Token = remoteToken;
-                config.Frp.Token = frpToken;
-                config.Frp.SakuraAccessKey = sakuraAccessKey;
+                    if (tempPath.Length > 0)
+                    {
+                        try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                    }
+                    Log.Warn("Config", $"Could not write {ConfigPath}: {ex.Message}");
+                    return false;
+                }
             }
         }
 
@@ -364,6 +469,8 @@ namespace ValleyRain
             config.Plugins ??= new ServerConfig.PluginSection();
             config.Smapi ??= new ServerConfig.SmapiSection();
             config.ModMarket ??= new ServerConfig.ModMarketSection();
+            config.Console ??= new ServerConfig.ConsoleSection();
+            config.Backup ??= new ServerConfig.BackupSection();
             config.Access ??= new ServerConfig.AccessSection();
             config.Remote ??= new ServerConfig.RemoteSection();
             config.Diagnostics ??= new ServerConfig.DiagnosticsSection();
@@ -394,7 +501,7 @@ namespace ValleyRain
                 .ToList();
             config.Access.AfkKickMessage = config.Access.AfkKickMessage?.Trim() ?? "你已挂机太久，已被服务器移出。";
 
-            config.Remote.BindAddress = config.Remote.BindAddress?.Trim() ?? "127.0.0.1";
+            config.Remote.BindAddress = NormalizeBindAddress(config.Remote.BindAddress);
             config.Remote.Token = config.Remote.Token?.Trim() ?? "";
             config.Update.Repository = config.Update.Repository?.Trim() ?? "";
             config.Update.Source = (config.Update.Source ?? "auto").Trim().ToLowerInvariant();
@@ -439,6 +546,30 @@ namespace ValleyRain
             config.ModMarket.NexusCatalogGiteeUrl = (config.ModMarket.NexusCatalogGiteeUrl ?? "").Trim();
         }
 
+        /// <summary>
+        /// Remote.BindAddress must be an IP literal or an HttpListener wildcard; arbitrary host
+        /// names are rejected so the panel's reverse proxy can never be pointed at a remote host.
+        /// </summary>
+        private static string NormalizeBindAddress(string? raw)
+        {
+            string value = (raw ?? "").Trim();
+            if (value.Length == 0)
+                return "127.0.0.1";
+            if (value is "*" or "+" or "localhost")
+                return value;
+
+            string candidate = value.Trim('[', ']');
+            if (System.Net.IPAddress.TryParse(candidate, out System.Net.IPAddress? parsed))
+            {
+                if (parsed.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+                    return $"[{parsed}]";
+                return parsed.ToString();
+            }
+
+            Log.Warn("Config", $"Remote.BindAddress = \"{raw}\" 不是有效的 IP 或通配符（*、+、localhost），已回退为 127.0.0.1。");
+            return "127.0.0.1";
+        }
+
         private static void Validate(ServerConfig config)
         {
             ServerConfig.NetworkSection network = config.Network;
@@ -475,7 +606,8 @@ namespace ValleyRain
                 "Access.AfkTimeoutMinutes", config.Access.AfkTimeoutMinutes, 0, 1440, 0);
 
             config.Remote.Port = RequireRange("Remote.Port", config.Remote.Port, 1024, 65535, 24643);
-            config.Remote.BindAddress = RequireText("Remote.BindAddress", config.Remote.BindAddress, "127.0.0.1");
+            config.Remote.BindAddress = NormalizeBindAddress(
+                RequireText("Remote.BindAddress", config.Remote.BindAddress, "127.0.0.1"));
 
             config.Diagnostics.SlowTickMs = RequireRange(
                 "Diagnostics.SlowTickMs", config.Diagnostics.SlowTickMs, 0, 60_000, 50);

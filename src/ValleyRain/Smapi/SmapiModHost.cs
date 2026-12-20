@@ -5,6 +5,7 @@ using System.Linq;
 using System.Linq.Expressions;
 using System.Reflection;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Text.Json.Nodes;
 using StardewModdingAPI;
 using StardewModdingAPI.Enums;
@@ -1175,7 +1176,7 @@ namespace ValleyRain.Smapi
                     context.Output.Write("  stats           兼容层运行统计（事件计数、命令数、运行时长）");
                     context.Output.Write("  market          mod 市场状态：Key、检查周期、待更新列表");
                     context.Output.Write("  search <词>     在 CurseForge / Nexus 搜索 mod");
-                    context.Output.Write("  install <来源>:<modId>  下载并安装 mod（如 CurseForge:123 或 Nexus:456）");
+                    context.Output.Write("  install <尾号|链接|来源:modId>  下载并安装 mod（如 19508 或 CurseForge:123）；尾号默认为 Nexus mod 尾号");
                     context.Output.Write("  update [id|all] 更新市场安装的 mod（重启后生效）");
                     context.Output.Write("  remove <id>     把 mod 目录移到 mods/.trash（重启后生效）");
                     break;
@@ -1329,63 +1330,99 @@ namespace ValleyRain.Smapi
 
         private static void SearchMarket(CommandContext context, string query)
         {
-            IReadOnlyList<ModMarketEntry> results = SmapiModMarket.Search(query, "", 10, out IReadOnlyList<string> errors);
-            foreach (string error in errors)
-                context.Output.Write("  ⚠ " + error);
-
-            if (results.Count == 0)
+            context.Output.Write($"正在后台搜索 mod 市场：{query}（结果写入日志）…");
+            Task.Run(() =>
             {
-                context.Output.Write("没有搜索结果。");
-                return;
-            }
+                try
+                {
+                    IReadOnlyList<ModMarketEntry> results = SmapiModMarket.Search(query, "", 10, out IReadOnlyList<string> errors);
+                    foreach (string error in errors)
+                        Log.Info("SMAPI", "  ⚠ " + error);
 
-            List<InstalledMarketMod> installed = SmapiModMarket.GetInstalledMarketMods();
-            context.Output.Write($"mod 市场搜索结果（{results.Count}）：");
-            foreach (ModMarketEntry entry in results)
-            {
-                InstalledMarketMod? local = installed.FirstOrDefault(item =>
-                    string.Equals(item.Source, entry.Source, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(item.ModId, entry.ModId, StringComparison.OrdinalIgnoreCase));
-                string state = local == null
-                    ? ""
-                    : PluginVersion.Compare(entry.Version, local.InstalledVersion) > 0
-                        ? $" · 可更新（当前 {local.InstalledVersion}）"
-                        : " · 已安装";
+                    if (results.Count == 0)
+                    {
+                        Log.Info("SMAPI", "mod 市场：没有搜索结果。");
+                        return;
+                    }
 
-                context.Output.Write($"  [{entry.Source}] {entry.Name} v{entry.Version}（{entry.ModId}）{state}");
-                if (!string.IsNullOrWhiteSpace(entry.Summary))
-                    context.Output.Write("      " + Truncate(entry.Summary, 90));
-                context.Output.Write($"      安装：mods install {entry.Source}:{entry.ModId}");
-            }
+                    List<InstalledMarketMod> installed = SmapiModMarket.GetInstalledMarketMods();
+                    Log.Info("SMAPI", $"mod 市场搜索结果（{results.Count}）：");
+                    foreach (ModMarketEntry entry in results)
+                    {
+                        InstalledMarketMod? local = installed.FirstOrDefault(item =>
+                            string.Equals(item.Source, entry.Source, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(item.ModId, entry.ModId, StringComparison.OrdinalIgnoreCase));
+                        string state = local == null
+                            ? ""
+                            : PluginVersion.Compare(entry.Version, local.InstalledVersion) > 0
+                                ? $" · 可更新（当前 {local.InstalledVersion}）"
+                                : " · 已安装";
+
+                        Log.Info("SMAPI", $"  [{entry.Source}] {entry.Name} v{entry.Version}（{entry.ModId}）{state}");
+                        if (!string.IsNullOrWhiteSpace(entry.Summary))
+                            Log.Info("SMAPI", "      " + Truncate(entry.Summary, 90));
+                        Log.Info("SMAPI", $"      安装：mods install {entry.Source}:{entry.ModId}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("SMAPI", "mod 市场搜索失败：" + ex.Message);
+                }
+            });
         }
 
         private static void InstallFromMarket(CommandContext context, string spec, string fileId)
         {
             if (string.IsNullOrWhiteSpace(spec))
             {
-                context.Output.Write("用法：mods install <来源>:<modId> [fileId]（如 CurseForge:123 或 Nexus:456）");
+                context.Output.Write("用法：mods install <Nexus 尾号|mod 链接|Nexus:<modId>|CurseForge:<modId>> [fileId]");
+                context.Output.Write("示例：mods install 19508 · mods install https://www.nexusmods.com/stardewvalley/mods/19508 · mods install CurseForge:123");
                 return;
             }
 
-            string modId = spec.Trim();
+            string raw = spec.Trim().Trim('"', '\'');
+            string modId = raw;
             string source = "";
-            int colon = modId.IndexOf(':');
-            if (colon > 0)
-            {
-                source = modId[..colon];
-                modId = modId[(colon + 1)..];
-            }
 
-            if (string.IsNullOrWhiteSpace(source))
+            // Nexus page link: https://www.nexusmods.com/stardewvalley/mods/19508
+            Match nexusUrl = Regex.Match(raw, @"nexusmods\.com/stardewvalley/mods/(\d+)", RegexOptions.IgnoreCase);
+            if (nexusUrl.Success)
             {
-                // No source given: prefer the first configured one.
-                source = SmapiModMarket.CurseForgeApiKey.Length > 0
-                    ? "CurseForge"
-                    : SmapiModMarket.NexusApiKey.Length > 0 ? "Nexus" : "";
-                if (source.Length == 0)
+                source = "Nexus";
+                modId = nexusUrl.Groups[1].Value;
+            }
+            else if (Regex.IsMatch(raw, @"^\d+$"))
+            {
+                // A bare number is the Nexus mod tail id (e.g. 19508).
+                source = "Nexus";
+                modId = raw;
+            }
+            else if (raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                     raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                source = "CurseForge";
+                modId = raw;
+            }
+            else
+            {
+                int colon = modId.IndexOf(':');
+                if (colon > 0)
                 {
-                    context.Output.Write("未配置任何 API Key：先在 Web 面板或 config.json → ModMarket 填写。");
-                    return;
+                    source = modId[..colon];
+                    modId = modId[(colon + 1)..];
+                }
+
+                if (string.IsNullOrWhiteSpace(source))
+                {
+                    // No source given: prefer the first configured one.
+                    source = SmapiModMarket.CurseForgeApiKey.Length > 0
+                        ? "CurseForge"
+                        : SmapiModMarket.NexusApiKey.Length > 0 ? "Nexus" : "";
+                    if (source.Length == 0)
+                    {
+                        context.Output.Write("未配置任何 API Key：先在 Web 面板或 config.json → ModMarket 填写。");
+                        return;
+                    }
                 }
             }
 

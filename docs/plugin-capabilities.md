@@ -291,7 +291,7 @@ ValleyRain 插件是**只运行在服务端进程内的扩展**，可以读取�
 
 已验证环境：
 
-- ValleyRain `0.9.10-alpha`，`Release` 构建
+- ValleyRain `0.9.13-alpha`，`Release` 构建
 - 新世界服务端 + 3 个 `ValleyClient` 无头客户端
 - `CapabilityProbe` 核心自检：**20 项 PASS，0 项 FAIL**
 - `CapabilityProbe` 保护集成：**10 项 PASS，0 项 FAIL**

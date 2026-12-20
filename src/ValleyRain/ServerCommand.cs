@@ -67,10 +67,18 @@ namespace ValleyRain
     /// </summary>
     public sealed class ServerCommandRegistry
     {
+        private readonly object sync = new();
         private readonly List<ServerCommand> commands = new List<ServerCommand>();
 
-        /// <summary>Registered commands, in registration order.</summary>
-        public IReadOnlyList<ServerCommand> Commands => commands;
+        /// <summary>Registered commands, in registration order (snapshot).</summary>
+        public IReadOnlyList<ServerCommand> Commands
+        {
+            get
+            {
+                lock (sync)
+                    return commands.ToArray();
+            }
+        }
 
         /// <summary>
         /// Adds a command. The first definition of a name wins, so a duplicate is
@@ -82,20 +90,34 @@ namespace ValleyRain
             {
                 throw new ArgumentNullException(nameof(command));
             }
-            if (Find(command.Name) != null)
+            lock (sync)
             {
-                Log.Warn("Commands", $"'{command.Name}' is already registered; keeping the existing definition.");
-                return;
-            }
+                if (FindUnlocked(command.Name) != null)
+                {
+                    Log.Warn("Commands", $"'{command.Name}' is already registered; keeping the existing definition.");
+                    return;
+                }
 
-            commands.Add(command);
+                commands.Add(command);
+            }
         }
 
         /// <summary>Removes a previously registered command (used when a plugin unloads).</summary>
-        public bool Unregister(ServerCommand command) => commands.Remove(command);
+        public bool Unregister(ServerCommand command)
+        {
+            lock (sync)
+                return commands.Remove(command);
+        }
 
         /// <summary>Finds a command by name or alias, ignoring case.</summary>
-        public ServerCommand? Find(string name)        {
+        public ServerCommand? Find(string name)
+        {
+            lock (sync)
+                return FindUnlocked(name);
+        }
+
+        private ServerCommand? FindUnlocked(string name)
+        {
             foreach (ServerCommand command in commands)
             {
                 if (string.Equals(command.Name, name, StringComparison.OrdinalIgnoreCase))
@@ -172,7 +194,10 @@ namespace ValleyRain
         /// <summary>Prints every command the viewer may run from the given entry point.</summary>
         public void PrintHelp(ICommandOutput output, CommandPermission viewer, CommandSource source)
         {
-            List<ServerCommand> visible = commands
+            ServerCommand[] snapshot;
+            lock (sync)
+                snapshot = commands.ToArray();
+            List<ServerCommand> visible = snapshot
                 .Where(command => command.IsAvailableIn(source) && viewer >= command.Permission)
                 .ToList();
 
@@ -201,7 +226,10 @@ namespace ValleyRain
         /// <summary>Every primary name and alias, for Tab completion.</summary>
         public IEnumerable<string> AllNames()
         {
-            foreach (ServerCommand command in commands.ToArray())
+            ServerCommand[] snapshot;
+            lock (sync)
+                snapshot = commands.ToArray();
+            foreach (ServerCommand command in snapshot)
             {
                 yield return command.Name;
                 foreach (string alias in command.Aliases)

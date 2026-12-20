@@ -14,7 +14,35 @@ namespace ValleyRain
     /// </summary>
     public sealed class ServerConfig
     {
-        public static ServerConfig Current { get; internal set; } = new ServerConfig();
+        private static volatile ServerConfig _current = new ServerConfig();
+
+        [ThreadStatic]
+        private static ServerConfig? _scopedCurrent;
+
+        /// <summary>
+        /// Active configuration. Offline panel requests push a thread-local override so
+        /// different instances can be served concurrently without clobbering each other.
+        /// </summary>
+        public static ServerConfig Current
+        {
+            get => _scopedCurrent ?? _current;
+            internal set
+            {
+                if (_scopedCurrent != null)
+                    _scopedCurrent = value;
+                else
+                    _current = value;
+            }
+        }
+
+        internal static ServerConfig? PushScope(ServerConfig config)
+        {
+            ServerConfig? previous = _scopedCurrent;
+            _scopedCurrent = config;
+            return previous;
+        }
+
+        internal static void PopScope(ServerConfig? previous) => _scopedCurrent = previous;
 
         public NetworkSection Network { get; set; } = new NetworkSection();
         public WorldSection World { get; set; } = new WorldSection();
@@ -465,9 +493,7 @@ namespace ValleyRain
             public string ResolvePluginsRoot()
             {
                 string dir = string.IsNullOrWhiteSpace(Directory) ? "plugins" : Directory.Trim();
-                return Path.IsPathRooted(dir)
-                    ? Path.GetFullPath(dir)
-                    : Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, dir));
+                return InstanceContext.Resolve(dir);
             }
         }
 
@@ -498,9 +524,7 @@ namespace ValleyRain
             public string ResolveModsRoot()
             {
                 string dir = string.IsNullOrWhiteSpace(Directory) ? "mods" : Directory.Trim();
-                return Path.IsPathRooted(dir)
-                    ? Path.GetFullPath(dir)
-                    : Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, dir));
+                return InstanceContext.Resolve(dir);
             }
         }
 
@@ -602,13 +626,13 @@ namespace ValleyRain
                     if (!string.IsNullOrEmpty(root) && !Directory.Exists(root))
                     {
                         Log.Warn("Paths", $"SavesDirectory 所在位置 {root} 不存在，已回退到服务端目录下的 saves。");
-                        return Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "saves"));
+                        return InstanceContext.Resolve("saves");
                     }
 
-                    return Path.GetFullPath(dir);
+                    return InstanceContext.Resolve(dir);
                 }
 
-                return Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, dir));
+                return InstanceContext.Resolve(dir);
             }
         }
     }

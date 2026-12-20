@@ -42,7 +42,7 @@ namespace ValleyRain
         private static bool _loaded;
         private static DateTime _lastWriteUtc = DateTime.MinValue;
 
-        public static string FilePath => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ops.json");
+        public static string FilePath => InstanceContext.Resolve("ops.json");
 
         public static IReadOnlyList<OpEntry> Entries
         {

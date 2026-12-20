@@ -45,7 +45,7 @@ namespace ValleyRain
         private static bool _hooked;
         private static int _loadErrors;
 
-        public static string DirectoryPath => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "rules");
+        public static string DirectoryPath => InstanceContext.Resolve("rules");
         public static int Count => Rules.Count;
         public static int LoadErrors => _loadErrors;
 

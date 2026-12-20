@@ -41,7 +41,9 @@ namespace ValleyRain
         private static string ResolveWorldFolder()
         {
             if (!string.IsNullOrWhiteSpace(SaveManager.ActiveWorldFolder))
-                return SaveManager.ActiveWorldFolder;
+                return SaveManager.IsSafeSaveFolderName(SaveManager.ActiveWorldFolder)
+                    ? SaveManager.ActiveWorldFolder
+                    : "";
 
             string configured = ServerConfig.Current.Paths.WorldSave;
             if (string.IsNullOrWhiteSpace(configured) ||
@@ -50,7 +52,7 @@ namespace ValleyRain
                 return "";
             }
 
-            return configured;
+            return SaveManager.IsSafeSaveFolderName(configured) ? configured : "";
         }
 
         /// <summary>Runs on every simulation tick; handles the startup snapshot and the timer.</summary>
@@ -174,19 +176,46 @@ namespace ValleyRain
                 string root = ResolveBackupRoot();
                 Directory.CreateDirectory(root);
 
-                string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                // Include milliseconds and a collision suffix; write to a unique temp file first and
+                // only delete that temp on failure so a concurrent/failed backup never removes an
+                // existing valid zip.
+                string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
                 string target = Path.Combine(root, $"{world}_{stamp}.zip");
+                for (int suffix = 2; File.Exists(target); suffix++)
+                    target = Path.Combine(root, $"{world}_{stamp}-{suffix}.zip");
+                string temp = target + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
 
                 var watch = Stopwatch.StartNew();
+                string snapshotDir = Path.Combine(
+                    Path.GetTempPath(), "valleyrain-backup-" + Guid.NewGuid().ToString("N"));
                 try
                 {
-                    ZipFile.CreateFromDirectory(source, target, CompressionLevel.Optimal, includeBaseDirectory: false);
+                    // Wait for any async save commit, then copy the save folder while the
+                    // committer is paused so the zip always sees a consistent snapshot.
+                    if (!SaveManager.FlushPendingCommits(TimeSpan.FromSeconds(30)))
+                        Log.Warn("Backup", "等待异步存档提交超时，将按当前磁盘状态创建快照。");
+
+                    SaveManager.RunWithSaveLock(() => CopyDirectorySnapshot(source, snapshotDir));
+
+                    ZipFile.CreateFromDirectory(snapshotDir, temp, CompressionLevel.Optimal, includeBaseDirectory: false);
+                    File.Move(temp, target, overwrite: false);
                 }
                 catch (Exception ex)
                 {
                     Log.Error("Backup", $"备份失败：{ex.Message}");
-                    try { if (File.Exists(target)) File.Delete(target); } catch { }
+                    try { if (File.Exists(temp)) File.Delete(temp); } catch { }
                     return false;
+                }
+                finally
+                {
+                    try
+                    {
+                        if (Directory.Exists(snapshotDir))
+                            Directory.Delete(snapshotDir, recursive: true);
+                    }
+                    catch
+                    {
+                    }
                 }
 
                 Prune(root, world, Math.Max(1, config.Keep));
@@ -224,6 +253,12 @@ namespace ValleyRain
         /// <summary>Reads every entry fully so a truncated or corrupt snapshot is detected.</summary>
         public static bool Verify(string fileName, out string message)
         {
+            lock (sync)
+                return VerifyCore(fileName, out message);
+        }
+
+        private static bool VerifyCore(string fileName, out string message)
+        {
             string? path = ResolveBackupPath(fileName);
             if (path == null)
             {
@@ -231,6 +266,25 @@ namespace ValleyRain
                 return false;
             }
 
+            return VerifyPathCore(path, out message);
+        }
+
+        /// <summary>Verifies a snapshot by full path, so callers can resolve it under a scope and read it without holding instance locks.</summary>
+        internal static bool VerifyPath(string? path, out string message)
+        {
+            lock (sync)
+            {
+                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                {
+                    message = "找不到备份文件。";
+                    return false;
+                }
+                return VerifyPathCore(path!, out message);
+            }
+        }
+
+        private static bool VerifyPathCore(string path, out string message)
+        {
             try
             {
                 using ZipArchive archive = ZipFile.OpenRead(path);
@@ -264,6 +318,12 @@ namespace ValleyRain
         /// </summary>
         public static string? RestoreToNewWorld(string fileName, out string message)
         {
+            lock (sync)
+                return RestoreToNewWorldCore(fileName, out message);
+        }
+
+        private static string? RestoreToNewWorldCore(string fileName, out string message)
+        {
             string? path = ResolveBackupPath(fileName);
             if (path == null)
             {
@@ -275,13 +335,49 @@ namespace ValleyRain
             if (world.Length == 0)
                 world = "world";
 
+            string savesRoot = ServerConfig.Current.Paths.ResolveSavesRoot();
+            return RestoreToNewWorldAt(path, world, savesRoot, out message);
+        }
+
+        /// <summary>
+        /// Extracts a resolved snapshot into a new world folder under <paramref name="savesRoot"/>.
+        /// Callers that already resolved paths can run the heavy extraction outside instance locks.
+        /// </summary>
+        internal static string? RestoreToNewWorldAt(string? path, string world, string savesRoot, out string message)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            {
+                message = "找不到备份文件。";
+                return null;
+            }
+
+            if (world.Length == 0 || !SaveManager.IsSafeSaveFolderName(world))
+                world = "world";
+
             string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
             string targetName = $"{world}_restored_{stamp}";
-            string savesRoot = ServerConfig.Current.Paths.ResolveSavesRoot();
+            for (int suffix = 2; Directory.Exists(Path.Combine(savesRoot, targetName)); suffix++)
+                targetName = $"{world}_restored_{stamp}-{suffix}";
             string targetDir = Path.Combine(savesRoot, targetName);
 
             try
             {
+                // Bound extraction before touching disk so a malicious/corrupt zip cannot fill it.
+                using (ZipArchive probe = ZipFile.OpenRead(path))
+                {
+                    const int maxEntries = 50_000;
+                    const long maxTotalBytes = 4L * 1024 * 1024 * 1024;
+                    if (probe.Entries.Count > maxEntries)
+                        throw new InvalidDataException($"备份条目数过多（{probe.Entries.Count}）。");
+                    long totalBytes = 0;
+                    foreach (ZipArchiveEntry entry in probe.Entries)
+                    {
+                        totalBytes += entry.Length;
+                        if (totalBytes > maxTotalBytes)
+                            throw new InvalidDataException("备份解压大小超过 4GB 限制。");
+                    }
+                }
+
                 Directory.CreateDirectory(targetDir);
                 ZipFile.ExtractToDirectory(path, targetDir, overwriteFiles: true);
                 NormalizeRestoredSave(targetDir, targetName);
@@ -358,15 +454,32 @@ namespace ValleyRain
             if (File.Exists(withZip))
                 return withZip;
 
-            return new DirectoryInfo(root)
-                .GetFiles("*.zip")
-                .Where(file => file.Name.Contains(name, StringComparison.OrdinalIgnoreCase))
-                .OrderByDescending(file => file.LastWriteTimeUtc)
-                .FirstOrDefault()?.FullName;
+            // No fuzzy substring fallback: a partial name must not silently select another world's backup.
+            return null;
         }
 
         /// <summary>Resolves a backup name to its full path for download, or null when it does not exist.</summary>
         public static string? ResolveBackupFile(string fileName) => ResolveBackupPath(fileName);
+
+        private static void CopyDirectorySnapshot(string source, string target)
+        {
+            Directory.CreateDirectory(target);
+            foreach (string file in Directory.GetFiles(source))
+            {
+                string name = Path.GetFileName(file);
+                // Skip staged temp files from an in-progress save (…tmp-<guid>).
+                if (name.Contains(".tmp-", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                File.Copy(file, Path.Combine(target, name), overwrite: true);
+            }
+            foreach (string directory in Directory.GetDirectories(source))
+            {
+                string name = Path.GetFileName(directory);
+                if (name.Contains(".tmp-", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                CopyDirectorySnapshot(directory, Path.Combine(target, name));
+            }
+        }
 
         private static void Prune(string root, string world, int keep)
         {
@@ -374,6 +487,7 @@ namespace ValleyRain
             {
                 foreach (FileInfo file in new DirectoryInfo(root)
                              .GetFiles($"{world}_*.zip")
+                             .Where(file => file.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                              .OrderByDescending(file => file.LastWriteTimeUtc)
                              .Skip(keep))
                 {

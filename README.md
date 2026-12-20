@@ -42,7 +42,7 @@
 <table>
   <tr>
     <th align="left">
-      0.9.10-alpha · Native Headless Server + WebUI + Mod Market &nbsp;
+      0.9.13-alpha · Native Headless Server + WebUI + Mod Market + Multi-Instance Panel/TUI &nbsp;
       <img src="https://img.shields.io/badge/Active%20Dev-Experimental-4F7942?style=flat-square" valign="middle" alt="Experimental" />
     </th>
   </tr>
@@ -55,6 +55,9 @@
         <li><b>WebUI</b>: dashboard, console, logs, players, plugins, SMAPI mod market, server management, settings and a built-in Wiki; one-click restart</li>
         <li><b>Plugin system</b>: <code>.vsp</code> packages, permissions, dependency graph, hot reload, config and samples</li>
         <li><b>SMAPI mods</b>: load SMAPI mods; Forge / Nexus market; keyless browsing; NXM install with a free Nexus API key; signed CDN direct-link install without any API key; recycle bin for disabled or replaced mods</li>
+        <li><b>Multi-instance &amp; standalone panel</b>: run <code>ValleyRain.exe --panel</code> to start the management panel alone (default <code>http://127.0.0.1:24640/</code>); create, clone, start, stop, restart, delete instances and tail logs. Every instance lives in <code>instances/&lt;id&gt;/</code> with its own game port, WebUI port, mods, plugins, saves and logs</li>
+        <li><b>Unified instance WebUI</b>: the panel port hosts every instance's full WebUI under <code>/i/&lt;id&gt;/</code>; while running it reverse-proxies to the instance RemoteApi, and while stopped the panel serves an offline API (config, mods, plugins, logs, saves, backups, access control and storage cleanup still work, and the instance can be started from the page)</li>
+        <li><b>Multi-instance master TUI</b>: <code>ValleyRain.exe --panel --tui</code> manages all instances from a full-screen terminal dashboard (start, stop, restart, delete, create, clone, logs); instance processes spawned by the panel get <code>--no-tui</code> so they never fight over the console</li>
         <li><b>Release packages</b>: win-x64 / win-arm64 self-contained builds with Content, webui, frp and runtime dependencies; no instance plugins or mods</li>
       </ul>
       <p>
@@ -75,9 +78,10 @@
 ### Quick Start
 
 1. Download `ValleyRain-win-x64.zip` (or `ValleyRain-win-arm64.zip`) from [Server Releases](https://github.com/ValleyRain-Server/ValleyRain-Server-Core/releases?q=v0.).
-2. Extract the archive and run `ValleyRain.exe --watchdog`.
-3. Optional: set `Remote.Enabled` to `true` in the generated `config.json` and open `http://127.0.0.1:24647/` for the WebUI (default is `false`).
-4. Put SMAPI mods in `mods/` and ValleyRain plugins (`.vsp`) in `plugins/`.
+2. Extract the archive and run `ValleyRain.exe --panel` to start the multi-instance panel alone (default `http://127.0.0.1:24640/`, port and token configurable in `panel.json`), or add `--tui` for the terminal master dashboard. Create/start instances there, or run `ValleyRain.exe --watchdog` directly to start the default instance.
+3. Legacy single-instance data in the program root is migrated automatically into `instances/default/` on first start. Each instance lives in `instances/<id>/` with its own `config.json`, `mods/`, `plugins/`, `saves/`, `logs/` and ports; `Content/`, `webui/` and `frp/` are shared.
+4. Open an instance's WebUI through the panel port: `http://127.0.0.1:24640/i/<id>/` (works even while the instance is stopped, with offline config/mod/plugin/log/save/backup management).
+5. Put SMAPI mods in `instances/<id>/mods/` and ValleyRain plugins (`.vsp`) in `instances/<id>/plugins/`.
 
 ---
 

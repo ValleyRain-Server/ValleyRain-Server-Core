@@ -1,6 +1,6 @@
 # ValleyRain 插件系统：功能与 API 参考
 
-> 适用版本：ValleyRain v0.9.10-alpha（插件 API v6）
+> 适用版本：ValleyRain v0.9.13-alpha（插件 API v6）
 > 相关源码：`src/ValleyRain/Plugins/`、`tools/pack-plugin.ps1`、`samples/`
 > 在线 API 参考：[docs/wiki/plugins.html](wiki/plugins.html)（浏览器打开）
 > 能力与可实现效果：[plugin-capabilities.md](plugin-capabilities.md)

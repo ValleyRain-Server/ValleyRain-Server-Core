@@ -6,7 +6,6 @@ using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
-using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -58,11 +57,13 @@ namespace ValleyRain.Smapi
         private const string InstallInfoFile = ".market.json";
         private const string IncomingFolder = ".incoming";
         private const long MaxArchiveBytes = 512L * 1024 * 1024;
+        private const long MaxExtractedBytes = 2L * 1024 * 1024 * 1024;
+        private const int MaxArchiveEntries = 50_000;
 
         private static readonly object Sync = new();
-        private static readonly HttpClient Client = CreateClient();
 
         private static bool _busy;
+        private static int _mutationCount;
         private static string _stage = "";
         private static int _percent;
         private static string _message = "";
@@ -272,7 +273,7 @@ namespace ValleyRain.Smapi
             bool keyMissing = normalizedSource == "Nexus" && NexusApiKey.Length == 0;
             if (keyMissing)
             {
-                message = "未配置 NexusMods API Key：先在 Web 面板或 config.json → ModMarket 填写。";
+                message = "未配置 NexusMods API Key（免费 Key 即可）：先在 Web 面板或 config.json → ModMarket 填写；实际下载会自动用内置浏览器模拟点击完成，无需 Premium。";
                 return false;
             }
 
@@ -323,7 +324,7 @@ namespace ValleyRain.Smapi
 
             if (NexusApiKey.Length == 0)
             {
-                message = "NXM 安装需要 Nexus API Key：先在 Web 面板或 config.json → ModMarket 填写。";
+                message = "NXM 安装需要免费的 Nexus API Key：先在 Web 面板或 config.json → ModMarket 填写。";
                 return false;
             }
 
@@ -478,9 +479,40 @@ namespace ValleyRain.Smapi
             return true;
         }
 
+        private static readonly HashSet<string> SupportedArchiveExtensions = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ".zip", ".7z", ".rar"
+        };
+
+        /// <summary>Returns a normalized supported archive extension, or null.</summary>
+        private static string? SupportedArchiveExtension(string? pathOrName)
+        {
+            if (string.IsNullOrWhiteSpace(pathOrName))
+                return null;
+            string extension = Path.GetExtension(pathOrName);
+            return SupportedArchiveExtensions.Contains(extension) ? extension.ToLowerInvariant() : null;
+        }
+
+        /// <summary>Picks the temporary/download extension from the file name or signed URL.</summary>
+        private static string ResolveArchiveExtension(string? fileName, string? url)
+        {
+            string? fromName = SupportedArchiveExtension(fileName);
+            if (fromName != null)
+                return fromName;
+
+            if (!string.IsNullOrWhiteSpace(url) && Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
+            {
+                string? fromUrl = SupportedArchiveExtension(Uri.UnescapeDataString(uri.AbsolutePath));
+                if (fromUrl != null)
+                    return fromUrl;
+            }
+
+            return ".zip";
+        }
+
         /// <summary>
         /// Validates a browser-generated Nexus CDN URL. This path only accepts Nexus hosts and
-        /// signed .zip links, so it cannot be used to fetch arbitrary URLs.
+        /// signed .zip/.7z/.rar links, so it cannot be used to fetch arbitrary URLs.
         /// </summary>
         internal static bool TryValidateNexusDirectUrl(string? value, out Uri? uri, out string? error)
         {
@@ -512,9 +544,10 @@ namespace ValleyRain.Smapi
                 return false;
             }
 
-            if (!parsed.AbsolutePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            string archiveName = Uri.UnescapeDataString(parsed.AbsolutePath);
+            if (!SupportedArchiveExtensions.Contains(Path.GetExtension(archiveName)))
             {
-                error = "目前只支持 .zip 直链；.7z / .rar 请先解压或改用 NXM 安装。";
+                error = "直链文件必须是 .zip / .7z / .rar 压缩包。";
                 return false;
             }
 
@@ -541,35 +574,22 @@ namespace ValleyRain.Smapi
 
             bool all = string.IsNullOrWhiteSpace(idOrAll) || idOrAll.Equals("all", StringComparison.OrdinalIgnoreCase);
             List<InstalledMarketMod> targets = GetInstalledMarketMods();
-            if (all)
+            if (!all)
             {
-                // "Update all" only touches mods with an actual newer file.
-                HashSet<string> pending = CheckUpdates(out _)
-                    .Select(update => update.Folder)
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                targets = targets.Where(item => pending.Contains(item.Folder)).ToList();
+                targets = targets.Where(item => Matches(item, idOrAll)).ToList();
                 if (targets.Count == 0)
                 {
-                    message = "通过市场安装的 mod 已是最新。";
+                    message = $"没有找到通过市场安装的 mod '{idOrAll}'。";
                     return false;
                 }
             }
-            else
+            else if (targets.Count == 0)
             {
-                targets = targets
-                    .Where(item => Matches(item, idOrAll))
-                    .ToList();
-            }
-
-            if (targets.Count == 0)
-            {
-                message = all
-                    ? "没有通过 mod 市场安装的 mod，无法检查更新。"
-                    : $"没有找到通过市场安装的 mod '{idOrAll}'。";
+                message = "没有通过 mod 市场安装的 mod，无法检查更新。";
                 return false;
             }
 
-            if (!TryBeginJob(all ? "更新全部 mod" : "更新 mod"))
+            if (!TryBeginJob(all ? "检查并更新全部 mod" : "更新 mod"))
             {
                 message = "已有安装/更新任务正在进行。";
                 return false;
@@ -580,10 +600,27 @@ namespace ValleyRain.Smapi
                 var lines = new List<string>();
                 try
                 {
-                    for (int index = 0; index < targets.Count; index++)
+                    List<InstalledMarketMod> actualTargets = targets;
+                    if (all)
                     {
-                        InstalledMarketMod target = targets[index];
-                        SetStage($"更新 {target.Name}", index * 100 / Math.Max(1, targets.Count));
+                        // Network update check also runs on the background worker, never the
+                        // simulation thread.
+                        SetStage("检查更新", 0);
+                        HashSet<string> pending = CheckUpdates(out _)
+                            .Select(update => update.Folder)
+                            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        actualTargets = targets.Where(item => pending.Contains(item.Folder)).ToList();
+                        if (actualTargets.Count == 0)
+                        {
+                            lines.Add("通过市场安装的 mod 已是最新。");
+                            return;
+                        }
+                    }
+
+                    for (int index = 0; index < actualTargets.Count; index++)
+                    {
+                        InstalledMarketMod target = actualTargets[index];
+                        SetStage($"更新 {target.Name}", index * 100 / Math.Max(1, actualTargets.Count));
                         try
                         {
                             // Keyless CurseForge versions come from file labels, not semver.
@@ -604,7 +641,9 @@ namespace ValleyRain.Smapi
                 }
             });
 
-            message = $"已开始更新 {targets.Count} 个 mod，完成后重启服务端生效。";
+            message = all
+                ? $"已开始检查并更新 {targets.Count} 个市场 mod，完成后重启服务端生效。"
+                : $"已开始更新 {targets.Count} 个 mod，完成后重启服务端生效。";
             return true;
         }
 
@@ -633,6 +672,12 @@ namespace ValleyRain.Smapi
                 return false;
             }
 
+            if (!TryBeginMutation(out string mutationError))
+            {
+                message = mutationError;
+                return false;
+            }
+
             try
             {
                 string folder = Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar));
@@ -648,6 +693,31 @@ namespace ValleyRain.Smapi
                 message = $"删除失败：{ex.Message}";
                 return false;
             }
+            finally
+            {
+                EndMutation();
+            }
+        }
+
+        internal static bool TryBeginMutation(out string error)
+        {
+            lock (Sync)
+            {
+                if (_busy)
+                {
+                    error = "已有安装/更新任务正在进行，请稍后再试。";
+                    return false;
+                }
+                _mutationCount++;
+                error = "";
+                return true;
+            }
+        }
+
+        internal static void EndMutation()
+        {
+            lock (Sync)
+                _mutationCount = Math.Max(0, _mutationCount - 1);
         }
 
         /// <summary>Locate a mod folder on disk when the in-memory snapshot no longer knows it.</summary>
@@ -878,12 +948,15 @@ namespace ValleyRain.Smapi
                 SetStage($"解析下载地址：{entry.Name}", 10);
                 string? resolved = SmapiModMarketApi.ResolveDownloadUrl(
                     normalized, modId, file.FileId, entry.PageUrl, file.FileName, out error, nexusDownloadQuery);
+                if (resolved == null && normalized == "Nexus" && !string.IsNullOrWhiteSpace(file.FileId))
+                    resolved = TryResolveNexusViaBrowser(modId, file.FileId, file.FileName, entry.Name, error, out error);
                 if (resolved == null)
                     throw new InvalidOperationException(error ?? "没有可用的下载地址。");
                 downloadUrl = resolved;
             }
 
-            string archive = Path.Combine(Path.GetTempPath(), "vrs-mod-" + Guid.NewGuid().ToString("N") + ".zip");
+            string archiveExtension = ResolveArchiveExtension(file.FileName, downloadUrl);
+            string archive = Path.Combine(Path.GetTempPath(), "vrs-mod-" + Guid.NewGuid().ToString("N") + archiveExtension);
             try
             {
                 SetStage($"下载 {entry.Name}", 15);
@@ -992,6 +1065,57 @@ namespace ValleyRain.Smapi
             }
         }
 
+        /// <summary>
+        /// FireSVM-style fallback: open the Nexus file page in the built-in WebView2 browser,
+        /// click “Manual/Slow download” and capture the signed CDN link (no Premium required).
+        /// </summary>
+        private static string? TryResolveNexusViaBrowser(
+            string modId,
+            string fileId,
+            string managedFileName,
+            string modName,
+            string? apiError,
+            out string? error)
+        {
+            error = apiError;
+            if (!NexusWebBrowser.IsRuntimeAvailable(out _))
+            {
+                error = (apiError != null ? apiError + "；" : "") +
+                        "自动模拟点击需要 Microsoft Edge WebView2 Runtime（Windows 10/11 通常已自带；Server Core 请安装 WebView2 Runtime，或继续用 NXM / 签名直链安装）。";
+                return null;
+            }
+
+            SetStage($"启动 Nexus 内置浏览器：{modName}", 12);
+            try
+            {
+                string signedUrl = NexusWebBrowser.Instance.ResolveManualDownloadUrl(
+                    modId,
+                    fileId,
+                    stage => SetStage($"Nexus 浏览器：{stage}", -1));
+                string fileName = NexusManualDownloadLink.ResolveDownloadFileName(signedUrl, managedFileName);
+                if (!NexusManualDownloadLink.IsCompressedFileName(fileName))
+                {
+                    error = $"Nexus 内置浏览器返回的文件不是压缩包（{fileName}），无法自动安装。";
+                    return null;
+                }
+                if (SupportedArchiveExtension(fileName) == null)
+                {
+                    error = $"Nexus 内置浏览器返回的是 {fileName}，目前只支持自动安装 .zip / .7z / .rar；请手动下载解压或用 NXM 安装。";
+                    return null;
+                }
+
+                Log.Info(Category, $"Nexus 内置浏览器已获取签名直链：{fileName}");
+                error = null;
+                return signedUrl;
+            }
+            catch (Exception ex)
+            {
+                error = (apiError != null ? apiError + "；" : "") + "内置浏览器自动下载失败：" + ex.Message;
+                Log.Warn(Category, error);
+                return null;
+            }
+        }
+
         private static string? TryInstallDependency(string uniqueId, int depth)
         {
             var errors = new List<string>();
@@ -1097,32 +1221,35 @@ namespace ValleyRain.Smapi
             int maxMb = Math.Clamp(Config.MaxDownloadMB, 1, 4096);
             long maxBytes = Math.Min(MaxArchiveBytes, maxMb * 1024L * 1024L);
 
-            using HttpResponseMessage response = Client
-                .GetAsync(url, HttpCompletionOption.ResponseHeadersRead)
-                .GetAwaiter()
-                .GetResult();
-            if (!response.IsSuccessStatusCode)
-                throw new InvalidOperationException($"下载失败：HTTP {(int)response.StatusCode} {response.ReasonPhrase}");
+            // CurseForge hosts share the same paths; fall back to the other official edges on failure.
+            IReadOnlyList<string> mirrors = HttpDownloader.GetMirrorUrls(url);
 
-            long? total = response.Content.Headers.ContentLength;
-            if (total.HasValue && total.Value > maxBytes)
-                throw new InvalidOperationException($"压缩包过大（{total.Value / 1024 / 1024} MB，上限 {maxMb} MB）。");
-
-            using Stream input = response.Content.ReadAsStream();
-            using var output = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None);
-            var buffer = new byte[81920];
-            long readTotal = 0;
-            int read;
-            while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+            var options = new DownloadOptions
             {
-                readTotal += read;
-                if (readTotal > maxBytes)
-                    throw new InvalidOperationException($"压缩包超过上限 {maxMb} MB。");
+                MaxBytes = maxBytes,
+                Parallelism = 4,
+                Progress = progress =>
+                {
+                    int percent = 15;
+                    if (progress.TotalBytes is long total && total > 0)
+                        percent = 15 + (int)Math.Min(50, 50 * progress.BytesReceived / total);
 
-                output.Write(buffer, 0, read);
-                if (total.HasValue && total.Value > 0)
-                    SetStage("下载中", 15 + (int)(50 * readTotal / total.Value));
-            }
+                    string speed = progress.BytesPerSecond >= 1024 * 1024
+                        ? $"{progress.BytesPerSecond / 1024 / 1024:F1} MB/s"
+                        : $"{progress.BytesPerSecond / 1024:F0} KB/s";
+                    SetStage($"下载中 {percent - 15}%（{speed}）", percent);
+                }
+            };
+
+            HttpDownloader.DownloadToFile(mirrors, targetPath, options, out _);
+        }
+
+        private enum ArchiveKind
+        {
+            Unknown,
+            Zip,
+            SevenZip,
+            Rar
         }
 
         private static void ExtractArchive(string archivePath, string targetDirectory)
@@ -1131,7 +1258,95 @@ namespace ValleyRain.Smapi
             string root = Path.GetFullPath(targetDirectory)
                 .TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
 
+            switch (DetectArchiveKind(archivePath))
+            {
+                case ArchiveKind.Zip:
+                    ExtractZipArchive(archivePath, targetDirectory, root);
+                    break;
+                case ArchiveKind.SevenZip:
+                case ArchiveKind.Rar:
+                    ExtractSharpCompressArchive(archivePath, targetDirectory, root);
+                    break;
+                default:
+                    throw new InvalidOperationException("不支持的压缩格式：仅支持 .zip / .7z / .rar 压缩包。");
+            }
+        }
+
+        private static ArchiveKind DetectArchiveKind(string archivePath)
+        {
+            try
+            {
+                using FileStream stream = File.OpenRead(archivePath);
+                byte[] magic = new byte[8];
+                int read = stream.Read(magic, 0, magic.Length);
+
+                if (read >= 4 && magic[0] == 0x50 && magic[1] == 0x4B &&
+                    ((magic[2] == 0x03 && magic[3] == 0x04) ||
+                     (magic[2] == 0x05 && magic[3] == 0x06) ||
+                     (magic[2] == 0x07 && magic[3] == 0x08)))
+                {
+                    return ArchiveKind.Zip;
+                }
+
+                if (read >= 6 && magic[0] == 0x37 && magic[1] == 0x7A && magic[2] == 0xBC &&
+                    magic[3] == 0xAF && magic[4] == 0x27 && magic[5] == 0x1C)
+                {
+                    return ArchiveKind.SevenZip;
+                }
+
+                // RAR4 (Rar!\x1a\x07\x00) and RAR5 (Rar!\x1a\x07\x01\x00) share the first 7 bytes.
+                if (read >= 7 && magic[0] == 0x52 && magic[1] == 0x61 && magic[2] == 0x72 &&
+                    magic[3] == 0x21 && magic[4] == 0x1A && magic[5] == 0x07)
+                {
+                    return ArchiveKind.Rar;
+                }
+            }
+            catch
+            {
+                // Fall back to the file extension below.
+            }
+
+            return Path.GetExtension(archivePath).ToLowerInvariant() switch
+            {
+                ".zip" => ArchiveKind.Zip,
+                ".7z" => ArchiveKind.SevenZip,
+                ".rar" => ArchiveKind.Rar,
+                _ => ArchiveKind.Unknown
+            };
+        }
+
+        private static string ResolveExtractionPath(string targetDirectory, string root, string relative)
+        {
+            if (relative.Contains(':') ||
+                relative.Split('/').Any(segment => segment is "." or ".."))
+            {
+                throw new InvalidOperationException($"压缩包包含非法路径：{relative}");
+            }
+            string fullPath = Path.GetFullPath(Path.Combine(targetDirectory, relative));
+            if (!fullPath.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"压缩包包含越界路径：{relative}");
+            return fullPath;
+        }
+
+        private static void CopyWithExtractionLimit(Stream input, Stream output, ref long extractedBytes)
+        {
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                extractedBytes += read;
+                if (extractedBytes > MaxExtractedBytes)
+                    throw new InvalidOperationException("压缩包解压后体积超过限制（2GB），已中止解压。");
+                output.Write(buffer, 0, read);
+            }
+        }
+
+        private static void ExtractZipArchive(string archivePath, string targetDirectory, string root)
+        {
             using ZipArchive zip = ZipFile.OpenRead(archivePath);
+            if (zip.Entries.Count > MaxArchiveEntries)
+                throw new InvalidOperationException($"压缩包条目数过多（{zip.Entries.Count}），已拒绝解压。");
+            long extractedBytes = 0;
             foreach (ZipArchiveEntry entry in zip.Entries)
             {
                 if (string.IsNullOrEmpty(entry.Name))
@@ -1141,12 +1356,41 @@ namespace ValleyRain.Smapi
                 if (relative.Length == 0)
                     continue;
 
-                string fullPath = Path.GetFullPath(Path.Combine(targetDirectory, relative));
-                if (!fullPath.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException($"压缩包包含越界路径：{entry.FullName}");
-
+                string fullPath = ResolveExtractionPath(targetDirectory, root, relative);
                 Directory.CreateDirectory(Path.GetDirectoryName(fullPath) ?? targetDirectory);
-                entry.ExtractToFile(fullPath, overwrite: true);
+                using Stream entryStream = entry.Open();
+                using FileStream output = new(fullPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                CopyWithExtractionLimit(entryStream, output, ref extractedBytes);
+            }
+        }
+
+        private static void ExtractSharpCompressArchive(string archivePath, string targetDirectory, string root)
+        {
+            using FileStream input = File.OpenRead(archivePath);
+            using SharpCompress.Readers.IReader reader = SharpCompress.Readers.ReaderFactory.Open(
+                input,
+                new SharpCompress.Readers.ReaderOptions { LeaveStreamOpen = true });
+
+            long extractedBytes = 0;
+            int entries = 0;
+            while (reader.MoveToNextEntry())
+            {
+                if (reader.Entry.IsDirectory)
+                    continue;
+
+                if (++entries > MaxArchiveEntries)
+                    throw new InvalidOperationException($"压缩包条目数过多（超过 {MaxArchiveEntries}），已拒绝解压。");
+
+                string key = reader.Entry.Key ?? "";
+                string relative = key.Replace('\\', '/').TrimStart('/');
+                if (relative.Length == 0)
+                    continue;
+
+                string fullPath = ResolveExtractionPath(targetDirectory, root, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(fullPath) ?? targetDirectory);
+                using Stream entryStream = reader.OpenEntryStream();
+                using FileStream output = new(fullPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                CopyWithExtractionLimit(entryStream, output, ref extractedBytes);
             }
         }
 
@@ -1382,7 +1626,7 @@ namespace ValleyRain.Smapi
         {
             lock (Sync)
             {
-                if (_busy)
+                if (_busy || _mutationCount > 0)
                     return false;
 
                 _busy = true;
@@ -1415,13 +1659,6 @@ namespace ValleyRain.Smapi
             }
 
             Log.Info(Category, message);
-        }
-
-        private static HttpClient CreateClient()
-        {
-            var client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
-            client.DefaultRequestHeaders.UserAgent.ParseAdd("ValleyRain/" + Cli.Banner.Version);
-            return client;
         }
 
         private static void TryDeleteDirectory(string path)

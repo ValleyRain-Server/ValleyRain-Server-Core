@@ -24,9 +24,13 @@ namespace ValleyRain
         private static Thread? _thread;
         private static volatile bool _running;
         private static string _prefix = "";
+        private static string _browserUrl = "";
 
         public static bool IsRunning => _running;
         public static string Prefix => _prefix;
+
+        /// <summary>Browser-usable instance WebUI root URL; wildcard binds map to 127.0.0.1.</summary>
+        public static string BrowserUrl => _browserUrl;
 
         public static void Start()
         {
@@ -47,6 +51,7 @@ namespace ValleyRain
                     listener.Start();
                     _listener = listener;
                     _prefix = prefix;
+                    _browserUrl = $"http://{WebUiLauncher.NormalizeHost(config.BindAddress)}:{config.Port}/";
                     _running = true;
                     _thread = new Thread(() => AcceptLoop(listener))
                     {
@@ -312,7 +317,8 @@ namespace ValleyRain
         {
             try
             {
-                return (long)(DateTime.Now - Process.GetCurrentProcess().StartTime).TotalSeconds;
+                using Process process = Process.GetCurrentProcess();
+                return (long)(DateTime.Now - process.StartTime).TotalSeconds;
             }
             catch
             {
@@ -320,34 +326,34 @@ namespace ValleyRain
             }
         }
 
-        internal static T RunOnMainThread<T>(Func<T> work, int timeoutMs)        {
-            T result = default!;
-            Exception? error = null;
-            using var done = new ManualResetEventSlim(false);
+        internal static T RunOnMainThread<T>(Func<T> work, int timeoutMs)
+        {
+            var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int abandoned = 0;
 
             Program.RunOnMainThread(() =>
             {
+                // If the waiting HTTP request already timed out, skip the side effects instead
+                // of executing the command late and throwing on a disposed wait handle.
+                if (Volatile.Read(ref abandoned) != 0)
+                    return;
                 try
                 {
-                    result = work();
+                    completion.TrySetResult(work());
                 }
                 catch (Exception ex)
                 {
-                    error = ex;
-                }
-                finally
-                {
-                    done.Set();
+                    completion.TrySetException(ex);
                 }
             });
 
-            if (!done.Wait(timeoutMs))
+            if (!completion.Task.Wait(timeoutMs))
+            {
+                Interlocked.Exchange(ref abandoned, 1);
                 throw new TimeoutException("The simulation thread did not respond in time.");
+            }
 
-            if (error != null)
-                throw error;
-
-            return result;
+            return completion.Task.GetAwaiter().GetResult();
         }
 
         /// <summary>Reads a request body with a hard size cap so a public endpoint cannot be memory-bombed.</summary>

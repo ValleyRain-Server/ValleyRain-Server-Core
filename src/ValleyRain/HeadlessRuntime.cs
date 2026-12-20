@@ -267,6 +267,19 @@ namespace ValleyRain
                 }
             }
 
+            try
+            {
+                if (NativeLibrary.TryLoad("liblwjgl_lz4", typeof(HeadlessRuntime).Assembly, null, out _))
+                {
+                    Log.Debug("Runtime", "Loaded native LZ4 library from the bundled runtime.");
+                    return;
+                }
+            }
+            catch
+            {
+                // Fall through to the warning below.
+            }
+
             Log.Warn("Runtime",
                 $"liblwjgl_lz4.dll not found or incompatible with {RuntimeInformation.ProcessArchitecture}; " +
                 "LZ4-compressed content may be unavailable. Place the matching DLL beside the server executable.");

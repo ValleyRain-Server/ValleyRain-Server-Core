@@ -22,3 +22,6 @@ src/ValleyRain/Content/*
 # Optional build-time mod-market API keys; never commit them.
 src/ValleyRain/curseforge.key
 src/ValleyRain/nexus.key
+
+# Build output of the bundled Textm editor source.
+tools/textm/target/

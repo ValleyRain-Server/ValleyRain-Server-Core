@@ -48,6 +48,9 @@ namespace ValleyRain.Cli.Tui
         public int MouseButton { get; init; }
 
         public bool MousePressed { get; init; }
+
+        /// <summary>True for drag/motion reports (SGR button bit 32).</summary>
+        public bool MouseMotion { get; init; }
     }
 
     /// <summary>
@@ -57,6 +60,7 @@ namespace ValleyRain.Cli.Tui
     /// </summary>
     internal sealed class TuiInputReader
     {
+        private readonly object lifeCycleSync = new();
         private readonly ConcurrentQueue<TuiInputEvent> events = new();
         private Thread? thread;
         private volatile bool running;
@@ -68,67 +72,94 @@ namespace ValleyRain.Cli.Tui
         private IntPtr stdinHandle = IntPtr.Zero;
         private uint originalMode;
         private bool modeSaved;
+        private static IntPtr forceRestoreHandle = IntPtr.Zero;
+        private static uint forceRestoreMode;
+        private static bool forceRestoreSaved;
 
         public void Start()
         {
-            if (thread is { IsAlive: true })
-                return;
-
-            // A previous dashboard session may have left decoded keys behind.
-            while (events.TryDequeue(out _))
+            lock (lifeCycleSync)
             {
+                if (thread is { IsAlive: true })
+                    return;
+
+                // A previous dashboard session may have left decoded keys behind.
+                while (events.TryDequeue(out _))
+                {
+                }
+
+                osThreadId = 0;
+                running = true;
+                EnterRawMode();
+
+                thread = new Thread(() =>
+                {
+                    osThreadId = GetCurrentThreadId();
+                    ReadLoop();
+                })
+                {
+                    IsBackground = true,
+                    Name = "TUI Input"
+                };
+                thread.Start();
             }
-
-            osThreadId = 0;
-            running = true;
-            EnterRawMode();
-
-            thread = new Thread(() =>
-            {
-                osThreadId = GetCurrentThreadId();
-                ReadLoop();
-            })
-            {
-                IsBackground = true,
-                Name = "TUI Input"
-            };
-            thread.Start();
         }
 
         public void Stop()
         {
-            running = false;
-
-            // Close our private console handle first: a pending ReadFile on it fails
-            // immediately, so the reader thread always leaves and stops stealing keys.
-            IntPtr handle = Interlocked.Exchange(ref readHandle, IntPtr.Zero);
-            if (handle != IntPtr.Zero && ownsReadHandle)
+            Thread? oldThread;
+            lock (lifeCycleSync)
             {
-                try { CloseHandle(handle); } catch { }
-            }
-            ownsReadHandle = false;
+                running = false;
+                oldThread = thread;
 
-            // Belt and braces for the (unlikely) case where the thread is parked elsewhere.
-            if (OperatingSystem.IsWindows() && osThreadId != 0)
+                // Close our private console handle first: a pending ReadFile on it fails
+                // immediately, so the reader thread always leaves and stops stealing keys.
+                IntPtr handle = Interlocked.Exchange(ref readHandle, IntPtr.Zero);
+                if (handle != IntPtr.Zero && ownsReadHandle)
+                {
+                    try { CloseHandle(handle); } catch { }
+                }
+                ownsReadHandle = false;
+
+                // Belt and braces for the (unlikely) case where the thread is parked elsewhere.
+                if (OperatingSystem.IsWindows() && osThreadId != 0)
+                {
+                    IntPtr threadHandle = IntPtr.Zero;
+                    try
+                    {
+                        threadHandle = OpenThread(ThreadTerminateAccess, false, osThreadId);
+                        if (threadHandle != IntPtr.Zero)
+                            CancelSynchronousIo(threadHandle);
+                    }
+                    catch
+                    {
+                    }
+                    finally
+                    {
+                        if (threadHandle != IntPtr.Zero)
+                            CloseHandle(threadHandle);
+                    }
+                }
+            }
+
+            // Wait for the reader thread to leave before restoring the console mode or letting
+            // a new Start() begin, otherwise an old blocked read can steal keys or leak CONIN$.
+            try
             {
-                IntPtr threadHandle = IntPtr.Zero;
-                try
-                {
-                    threadHandle = OpenThread(ThreadTerminateAccess, false, osThreadId);
-                    if (threadHandle != IntPtr.Zero)
-                        CancelSynchronousIo(threadHandle);
-                }
-                catch
-                {
-                }
-                finally
-                {
-                    if (threadHandle != IntPtr.Zero)
-                        CloseHandle(threadHandle);
-                }
+                if (oldThread != null && oldThread.IsAlive && !ReferenceEquals(oldThread, Thread.CurrentThread))
+                    oldThread.Join(3000);
+            }
+            catch
+            {
             }
 
-            RestoreMode();
+            lock (lifeCycleSync)
+            {
+                if (ReferenceEquals(thread, oldThread))
+                    thread = null;
+                RestoreMode();
+            }
         }
 
         public bool TryRead(out TuiInputEvent value) => events.TryDequeue(out value);
@@ -215,6 +246,9 @@ namespace ValleyRain.Cli.Tui
 
                 originalMode = mode;
                 modeSaved = true;
+                forceRestoreHandle = stdinHandle;
+                forceRestoreMode = mode;
+                forceRestoreSaved = true;
 
                 uint raw = mode;
                 raw &= ~(EnableProcessedInput | EnableLineInput | EnableEchoInput | EnableQuickEditMode);
@@ -225,6 +259,15 @@ namespace ValleyRain.Cli.Tui
             {
                 modeSaved = false;
             }
+        }
+
+        /// <summary>Restores the console mode captured before TUI raw mode, even after a child TUI editor.</summary>
+        internal static void ForceRestoreConsoleMode()
+        {
+            try { Console.TreatControlCAsInput = false; } catch { }
+            if (!forceRestoreSaved || forceRestoreHandle == IntPtr.Zero)
+                return;
+            try { SetConsoleMode(forceRestoreHandle, forceRestoreMode); } catch { }
         }
 
         private void RestoreMode()
@@ -273,8 +316,19 @@ namespace ValleyRain.Cli.Tui
                     if (!ownsHandle)
                         handle = GetStdHandle(StdInputHandle);
 
-                    readHandle = handle;
-                    ownsReadHandle = ownsHandle;
+                    lock (lifeCycleSync)
+                    {
+                        if (!running)
+                        {
+                            if (ownsHandle)
+                            {
+                                try { CloseHandle(handle); } catch { }
+                            }
+                            return;
+                        }
+                        readHandle = handle;
+                        ownsReadHandle = ownsHandle;
+                    }
                     stream = new FileStream(new SafeFileHandle(handle, ownsHandle: false), FileAccess.Read, 4096);
                 }
                 else
@@ -311,6 +365,8 @@ namespace ValleyRain.Cli.Tui
 
             private readonly ConcurrentQueue<TuiInputEvent> output;
             private readonly StringBuilder parameters = new(16);
+            private readonly object sync = new();
+            private Timer? escapeTimer;
             private State state = State.Ground;
 
             public Parser(ConcurrentQueue<TuiInputEvent> output)
@@ -320,48 +376,77 @@ namespace ValleyRain.Cli.Tui
 
             public void Feed(char c)
             {
-                switch (state)
+                lock (sync)
                 {
-                    case State.Ground:
-                        FeedGround(c);
-                        break;
-
-                    case State.Escape:
-                        if (c == '[')
-                        {
-                            parameters.Clear();
-                            state = State.Csi;
-                        }
-                        else if (c == 'O')
-                        {
-                            parameters.Clear();
-                            state = State.Ss3;
-                        }
-                        else
-                        {
-                            Emit(new TuiInputEvent { Key = TuiKey.Escape });
-                            state = State.Ground;
+                    switch (state)
+                    {
+                        case State.Ground:
                             FeedGround(c);
-                        }
-                        break;
+                            break;
 
-                    case State.Csi:
-                        if (c >= 0x40 && c <= 0x7E)
-                        {
-                            HandleCsi(c);
+                        case State.Escape:
+                            CancelEscapeTimer();
+                            if (c == '[')
+                            {
+                                parameters.Clear();
+                                state = State.Csi;
+                            }
+                            else if (c == 'O')
+                            {
+                                parameters.Clear();
+                                state = State.Ss3;
+                            }
+                            else
+                            {
+                                Emit(new TuiInputEvent { Key = TuiKey.Escape });
+                                state = State.Ground;
+                                FeedGround(c);
+                            }
+                            break;
+
+                        case State.Csi:
+                            if (c >= 0x40 && c <= 0x7E)
+                            {
+                                HandleCsi(c);
+                                state = State.Ground;
+                            }
+                            else if (parameters.Length < 32)
+                            {
+                                parameters.Append(c);
+                            }
+                            break;
+
+                        case State.Ss3:
+                            HandleSs3(c);
                             state = State.Ground;
-                        }
-                        else if (parameters.Length < 32)
-                        {
-                            parameters.Append(c);
-                        }
-                        break;
-
-                    case State.Ss3:
-                        HandleSs3(c);
-                        state = State.Ground;
-                        break;
+                            break;
+                    }
                 }
+            }
+
+            private void CancelEscapeTimer()
+            {
+                try { escapeTimer?.Dispose(); } catch { }
+                escapeTimer = null;
+            }
+
+            private void FlushStandaloneEscape()
+            {
+                lock (sync)
+                {
+                    if (state != State.Escape)
+                        return;
+                    state = State.Ground;
+                    Emit(new TuiInputEvent { Key = TuiKey.Escape });
+                }
+            }
+
+            private void ArmEscapeTimer()
+            {
+                CancelEscapeTimer();
+                // A real terminal escape sequence arrives in one burst; a lone Esc leaves the
+                // parser waiting, so flush it after a short idle window.
+                escapeTimer = new Timer(_ => FlushStandaloneEscape(), null, 35, Timeout.Infinite);
             }
 
             private void FeedGround(char c)
@@ -369,6 +454,7 @@ namespace ValleyRain.Cli.Tui
                 if (c == '\u001b')
                 {
                     state = State.Escape;
+                    ArmEscapeTimer();
                     return;
                 }
 
@@ -437,13 +523,17 @@ namespace ValleyRain.Cli.Tui
                         int.TryParse(parts[1], out int x) &&
                         int.TryParse(parts[2], out int y))
                     {
+                        bool motion = (button & 32) != 0;
+                        bool wheel = (button & 64) != 0;
+                        int buttonId = wheel ? 64 + (button & 3) : button & 3;
                         Emit(new TuiInputEvent
                         {
                             Key = TuiKey.Mouse,
-                            MouseButton = button & 0x7F,
+                            MouseButton = buttonId,
                             MouseX = x,
                             MouseY = y,
-                            MousePressed = final == 'M'
+                            MousePressed = final == 'M',
+                            MouseMotion = motion
                         });
                     }
                     return;

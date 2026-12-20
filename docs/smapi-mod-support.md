@@ -1,6 +1,6 @@
 # SMAPI Mod 支持：无头宿主技术方案
 
-> 目标版本：ValleyRain v0.9.10-alpha（源自 ValleyServer 3.x）+ SMAPI 4.5.2 + Stardew Valley 1.6.15
+> 目标版本：ValleyRain v0.9.13-alpha（源自 ValleyServer 3.x）+ SMAPI 4.5.2 + Stardew Valley 1.6.15
 > 相关文档：[插件系统功能与 API](plugin-api.md)
 
 ---
@@ -382,13 +382,13 @@ ICommandHelper Add(string name, string documentation, Action<string, string[]> c
 
 服务端内置一个类似 MCSManager 的 mod 市场：Web 面板「SMAPI mod」页可直接搜索、安装、更新、删除，命令行对应 `mods search / install / update / remove / market`。
 
-- 面板体验：页面分「已安装 mod / mod 市场 / 运行状态」三个标签（与插件页一致）。市场标签内再分 **Forge / Nexus / 市场设置** 三个子页：Forge 与 Nexus 各自有独立的搜索、仅未安装/仅已安装筛选、热度/最近更新/名称排序和分页（每页 12 条），卡片为紧凑横向布局（缩略图 + 名称 / 作者 / 版本 / id / 下载量 + 两行简介 + 安装、页面按钮）。顶部「链接安装」小卡片默认展开，支持按 ID 和 NXM 链接安装；API Key 与目录线路统一收在「市场设置」里。下载、安装、更新与目录同步进度在市场标签内常驻显示，另有一个右下角悬浮进度条，切到其他页面也能看到。
-- Forge 目录自动同步（免终端用户 Key）：仓库里的 独立仓库 `ValleyRain-Mod-Market` 的 `.github/workflows/forge-catalog.yml` 每 6 小时生成 `catalog.json` 并提交到 **`main` 分支**——配置了 Secret `CURSEFORGE_API_KEY` 时走官方 API；**没有 Key 时**用 cfwidget 公共镜像做「mod ↔ 作者」关系遍历（从 `tools/forge-catalog/seeds.json` 的 120 个热门种子出发，约上千次请求可收集 1000 条），同样不需要任何 Key（Actions 机房 IP 会被 CurseForge 的 Cloudflare 拦截，所以不能直接抓网页）。服务端从 GitHub / Gitee 两条线路拉取（面板可选线路，默认 GitHub 优先，失败自动回退 jsDelivr / ghfast 镜像），缓存到运行目录 `data/forge-cache.json`；也可切「官方 API」线路用自填 Key 直连。
-- Nexus 目录同样自动同步且免 Key 浏览：同一 workflow 会解析 Pathoschild 的 SMAPI 兼容列表（`SmapiCompatibilityList/develop/data/mods.jsonc`），生成 `nexus-catalog.json` 并提交到 `ValleyRain-Mod-Market` 仓库的 `main` 分支（约 4500 个 Nexus mod，含名称、作者与兼容状态，自动去重）。服务端缓存到 `data/nexus-cache.json`，市场里可直接搜索、筛选、翻页并跳转 Nexus 页面；只有**安装**才需要用户自己的 Nexus API Key。
+- 面板体验：页面分「已安装 mod / mod 市场 / 运行状态」三个标签（与插件页一致）。市场标签内再分 **Forge / Nexus / 市场设置** 三个子页：Forge 与 Nexus 各自有独立的搜索、仅未安装/仅已安装筛选、热度/最近更新/名称排序和分页（每页 12 条），卡片为紧凑横向布局（缩略图 + 名称 / 作者 / 版本 / id / 下载量 + 两行简介 + 安装、页面按钮）。顶部「链接安装」小卡片默认展开，**直接输入 Nexus 尾号（如 `19508`，即 `https://www.nexusmods.com/stardewvalley/mods/19508` 的尾号）或 Nexus 页面链接即可安装**，也支持 `Nexus:12345`、`CurseForge:123` 和 NXM 链接；终端 TUI 的 mod 页按 `i`（或控制台 `mods install 19508`）同样支持尾号安装；API Key 与目录线路统一收在「市场设置」里。下载、安装、更新与目录同步进度在市场标签内常驻显示，另有一个右下角悬浮进度条，切到其他页面也能看到。
+- Forge 目录自动同步（免终端用户 Key）：独立仓库 `ValleyRain-Mod-Market` 的 `.github/workflows/forge-catalog.yml` 每 6 小时生成 `catalog.json` 并提交到 **`main` 分支**——配置了 Secret `CURSEFORGE_API_KEY` 时走官方 API；**没有 Key 时**用 cfwidget 公共镜像做「mod ↔ 作者」关系遍历（从 `tools/forge-catalog/seeds.json` 的 120 个热门种子出发，约上千次请求可收集 1000 条），同样不需要任何 Key（Actions 机房 IP 会被 CurseForge 的 Cloudflare 拦截，所以不能直接抓网页）。服务端从 GitHub / Gitee 两条线路拉取（面板可选线路，默认 GitHub 优先，失败自动回退 jsDelivr / ghfast 镜像），缓存到运行目录 `data/forge-cache.json`；也可切「官方 API」线路用自填 Key 直连。
+- Nexus 目录同样自动同步且免 Key 浏览：同一 workflow 会解析 Pathoschild 的 SMAPI 兼容列表（`SmapiCompatibilityList/develop/data/mods.jsonc`），生成 `nexus-catalog.json` 并提交到 `ValleyRain-Mod-Market` 仓库的 `main` 分支（约 4500 个 Nexus mod，含名称、作者与兼容状态，自动去重）。服务端缓存到 `data/nexus-cache.json`，市场里可直接搜索、筛选、翻页并跳转 Nexus 页面；**安装**需要免费的 Nexus API Key 读取文件列表，实际下载由内置浏览器模拟点击完成。
 - 目录仓库一次性配置：①（可选）在仓库 Settings → Secrets 添加 `CURSEFORGE_API_KEY`，没有也能免 Key 生成 Forge 目录；② 把本次改动推到 `main`（含 workflow 与 `tools/forge-catalog/sync.mjs`）；③ 手动运行一次 `forge-catalog` workflow（或等 6 小时），它会同时更新 `ValleyRain-Mod-Market` 仓库的 `catalog.json` 与 `nexus-catalog.json`；④ Gitee 可用镜像/导入该分支，分别把 `CatalogGiteeUrl` / `NexusCatalogGiteeUrl` 填成 gitee raw 地址即可双线路。
 - 配置：`config.json → ModMarket`（`NexusApiKey`、`CurseForgeApiKey`、`UpdateCheckHours`、`MaxDownloadMB`、`TrashDirectory`、`CatalogSource`、`CatalogGithubUrl`、`CatalogGiteeUrl`、`NexusCatalogGithubUrl`、`NexusCatalogGiteeUrl`），也可在 Web 面板保存。
 - 内置 Key：构建时可用 `-p:CurseForgeApiKey=…` / `-p:NexusApiKey=…`，或把 Key 放在项目下的 `curseforge.key` / `nexus.key`（均已加入 `.gitignore`）。Key 会作为程序集元数据打进发布包，用户开箱即用；**`config.json` 里填了自定义 Key 时优先使用自定义 Key**。
-- 安装流程：解析元数据 → 取最新文件 → 下载 zip → 安全解压（拒绝 `..` 越界）→ 读取 `manifest.json` → 尽力补装缺失的必需依赖（免 Key 时也能补装常见框架）→ 目标目录已存在则移入 `mods/.trash` → 结果落到 `mods/<Name>/` → 写入 `.market.json`（来源、modId、fileId、版本）。
+- 安装流程：解析元数据 → 取最新文件 → 解析下载地址（Nexus 直链被 Premium 限制时自动回退到内置 WebView2 浏览器模拟点击）→ 并行分块下载 zip → 安全解压（拒绝 `..` 越界）→ 读取 `manifest.json` → 尽力补装缺失的必需依赖（免 Key 时也能补装常见框架）→ 目标目录已存在则移入 `mods/.trash` → 结果落到 `mods/<Name>/` → 写入 `.market.json`（来源、modId、fileId、版本）。
 - 更新：按 `.market.json` 对比来源版本；`mods update all` 一键更新，旧版本保留在 `mods/.trash`。
 - 启停与回收站：**禁用会把 mod 目录移入 `mods/.trash`**（附 `.trashinfo.json` 标记，可在「回收站」卡片里还原），**删除是永久删除**（二次确认，不走回收站）；回收站卡片显示条目数与占用空间，支持单条还原/永久删除和一键清空。
 - 已安装列表：支持关键词筛选、全选与批量禁用（入回收站）/批量删除（永久）。
@@ -400,9 +400,10 @@ ICommandHelper Add(string name, string documentation, Action<string, string[]> c
 
 - Forge 目录由 Actions 免 Key 生成；只有切到「官方 API」线路直连 CurseForge 时才需要自己的 Key（免费账号可在 console.curseforge.com 申请）。**下载/安装本身仍然免 Key**：通过公共镜像 cfwidget 取文件列表、从 CurseForge CDN 直接下载。目录为空时也可用「按 ID 安装」或 `mods install CurseForge:<modId|页面链接>`。
 - CurseForge 会按 IP 限流，同步默认 6 小时一次、1000 条；频繁点「同步目录」可能返回 429。
-- Nexus 目录来自 SMAPI 兼容列表，可免 Key 浏览约 4500 个 mod；**安装**需要自己的 Nexus API Key（免费 Key 只能读取元数据与文件列表）。
-- 免费 Nexus 账号可通过「粘贴 NXM 链接」安装：在 N 网文件页点「Mod Manager Download」复制 `nxm://...` 链接，市场会带着链接里的 `key/expires` 调 `download_link.json`。**NXM 只免除 Premium，不免 API Key**：仍需要一个免费的 Nexus API Key（不带 `apikey` 调 `download_link.json` 会返回 401）；授权会过期，失败时重新复制即可。直接用 API Key 调 `download_link.json`（不带 NXM 参数）仍然需要 Premium。
-- 如果不想配置 API Key，可在「链接安装」粘贴 Nexus 签名直链（浏览器右键「Download」→「复制链接地址」，形如 `...zip?md5=...&expires=...&user_id=...`），服务端直接下载安装；**完全不需要 API Key**，但只支持 `.zip`，链接会过期，且只接受 Nexus CDN 域名（`nexus-cdn.com` / `files.nexusmods.com`）。
+- Nexus 目录来自 SMAPI 兼容列表，可免 Key 浏览约 4500 个 mod；**安装**需要自己的免费 Nexus API Key 读取元数据与文件列表，但**下载不需要 Premium**：移植了小火星露谷管理器（FireSVM）的模拟点击方案，点击卡片「安装 / 更新」后会打开内置 WebView2 浏览器窗口访问 Nexus 文件页，自动点击 Manual / Slow download 并拦截签名 CDN 链接，交给并行下载器下载。首次使用请先在 Nexus 页点击「Nexus 登录」在弹出窗口里登录一次（登录态保存在实例 `data/nexus-browser/`）；若安装过程中检测到未登录，会在弹窗等待登录后自动继续；遇到 Nexus 下载页 “Something went wrong.” 会自动刷新重试最多 3 次；点击失败时会调用页面接口获取下载链接作为兜底。
+- 内置浏览器依赖 Microsoft Edge WebView2 Runtime（Windows 10/11 通常已自带）；Windows Server Core 等缺少 WebView2 的环境会给出提示，并仍可用 NXM 链接或签名直链安装。
+- 免费 Nexus 账号也可通过「粘贴 NXM 链接」安装：在 N 网文件页点「Mod Manager Download」复制 `nxm://...` 链接，市场会带着链接里的 `key/expires` 调 `download_link.json`。**NXM 只免除 Premium，不免 API Key**：仍需要一个免费的 Nexus API Key（不带 `apikey` 调 `download_link.json` 会返回 401）；授权会过期，失败时重新复制即可。直接用 API Key 调 `download_link.json`（不带 NXM 参数）仍然需要 Premium。
+- 如果不想配置 API Key，可在「链接安装」粘贴 Nexus 签名直链（浏览器右键「Download」→「复制链接地址」，形如 `...zip?md5=...&expires=...&user_id=...`），服务端直接下载安装；**完全不需要 API Key**，支持 `.zip` / `.7z` / `.rar` 压缩包（内置 SharpCompress 解压），链接会过期，且只接受 Nexus CDN 域名（`nexus-cdn.com` / `files.nexusmods.com`）。
 - CurseForge 作者可以关闭第三方下载（官方 API 返回空地址）。
 - 两种情况都会返回可读错误与 mod 页面链接，不会静默失败。
 

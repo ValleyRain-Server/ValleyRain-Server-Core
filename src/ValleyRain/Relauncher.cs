@@ -55,7 +55,7 @@ namespace ValleyRain
                     startInfo.ArgumentList.Add(original[i]);
                 }
 
-                Process.Start(startInfo);
+                using Process? helper = Process.Start(startInfo);
                 Log.Info("Restart", "已启动重启助手，等待旧进程退出后重新拉起服务端。");
             }
             catch (Exception ex)
@@ -67,7 +67,7 @@ namespace ValleyRain
         public static int RunHelper(string[] args)
         {
             // --relaunch-helper <pid> -- <original server arguments...>
-            if (args.Length < 4 || args[2] != "--")
+            if (args.Length < 3 || args[2] != "--")
                 return 1;
 
             if (!int.TryParse(args[1], out int pid))
@@ -75,14 +75,21 @@ namespace ValleyRain
 
             try
             {
+                bool exited = true;
                 try
                 {
                     using Process process = Process.GetProcessById(pid);
-                    process.WaitForExit(60000);
+                    exited = process.WaitForExit(60000);
                 }
                 catch
                 {
                     // The old process already exited.
+                }
+
+                if (!exited)
+                {
+                    WriteLog($"等待旧进程 {pid} 退出超时，已取消重启以避免双开服务端。");
+                    return 1;
                 }
 
                 Thread.Sleep(1200);
@@ -101,7 +108,7 @@ namespace ValleyRain
                 foreach (string argument in args.Skip(3))
                     startInfo.ArgumentList.Add(argument);
 
-                Process.Start(startInfo);
+                using Process? restarted = Process.Start(startInfo);
                 WriteLog("服务端已重新启动。");
                 return 0;
             }
@@ -116,7 +123,7 @@ namespace ValleyRain
         {
             try
             {
-                string directory = Path.Combine(AppContext.BaseDirectory, "logs");
+                string directory = ResolveLogDirectory(Environment.GetCommandLineArgs());
                 Directory.CreateDirectory(directory);
                 File.AppendAllText(
                     Path.Combine(directory, "relaunch.log"),
@@ -125,6 +132,18 @@ namespace ValleyRain
             catch
             {
             }
+        }
+
+        private static string ResolveLogDirectory(string[] commandLine)
+        {
+            int separator = Array.IndexOf(commandLine, "--");
+            string[] serverArgs = separator >= 0 && separator + 1 < commandLine.Length
+                ? commandLine[(separator + 1)..]
+                : commandLine;
+            string id = InstanceStore.ReadInstanceArgument(serverArgs);
+            if (InstanceStore.IsValidId(id) && Directory.Exists(InstanceStore.GetInstanceRoot(id)))
+                return InstanceStore.GetLogDirectory(id);
+            return InstanceContext.Resolve("logs");
         }
     }
 }

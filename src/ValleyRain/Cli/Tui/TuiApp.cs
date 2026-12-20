@@ -38,7 +38,8 @@ namespace ValleyRain.Cli.Tui
             Saves,
             PluginLogs,
             PluginConfig,
-            PluginInstall
+            PluginInstall,
+            ModInstall
         }
 
         private static readonly string[] ActionLabels =
@@ -74,6 +75,8 @@ namespace ValleyRain.Cli.Tui
 
         /// <summary>Set when the operator switches the interface mode to CLI from inside the TUI.</summary>
         private static volatile bool exitToConsole;
+        private static string? pendingEditorPath;
+        private static bool editorActive;
 
         // 插件页 / 设置页状态（只在渲染线程读写）
         private static int pluginIndex;
@@ -91,12 +94,41 @@ namespace ValleyRain.Cli.Tui
         private static bool pluginConfigEditing;
         private static string pluginConfigEditText = "";
         private static string pluginInstallText = "";
+        private static string modInstallText = "";
         private static int settingsIndex;
         private static bool settingsEditing;
         private static string settingsEditText = "";
         private static bool settingsSearching;
         private static string settingsSearchText = "";
         private static string settingsFilter = "";
+        private static int settingsTabIndex;
+        private static readonly List<(int Start, int End, int Index)> settingsTabHits = new();
+        private static readonly Dictionary<int, int> settingsRowHits = new();
+
+        private sealed class SettingsTabDef
+        {
+            public SettingsTabDef(string shortLabel, string title, params string[] groups)
+            {
+                ShortLabel = shortLabel;
+                Title = title;
+                Groups = groups;
+            }
+
+            public string ShortLabel { get; }
+            public string Title { get; }
+            public string[] Groups { get; }
+        }
+
+        private static readonly SettingsTabDef[] SettingsTabs =
+        {
+            new("网络", "网络与远程", ServerSettings.GroupNetwork, ServerSettings.GroupRemote, ServerSettings.GroupFrp),
+            new("世界", "世界与主机", ServerSettings.GroupWorld),
+            new("模拟", "游戏模拟", ServerSettings.GroupSimulation, ServerSettings.GroupRuntime),
+            new("界面", "界面与日志", ServerSettings.GroupInterface),
+            new("插件", "插件配置", ServerSettings.GroupPlugins),
+            new("维护", "备份与维护", ServerSettings.GroupBackup, ServerSettings.GroupAccess,
+                ServerSettings.GroupDiagnostics, ServerSettings.GroupUpdate, ServerSettings.GroupMaintenance)
+        };
 
         // 存档页状态（只在渲染线程读写；列表每 2 秒刷新一次，避免逐帧 IO）
         private static int savesIndex;
@@ -212,9 +244,23 @@ namespace ValleyRain.Cli.Tui
             try { screen.Exit(); } catch { }
         }
 
+        /// <summary>
+        /// Best-effort terminal restoration for process-exit / unhandled-exception paths where
+        /// taking renderSync could deadlock. Safe to call from any thread.
+        /// </summary>
+        internal static void EmergencyRestoreTerminal()
+        {
+            running = false;
+            IsActive = false;
+            try { input.Stop(); } catch { }
+            try { screen.Exit(); } catch { }
+            try { Terminal.Sink = null; } catch { }
+        }
+
         /// <summary>Restores the normal console. Safe to call more than once.</summary>
         public static void Stop()
         {
+            bool editorWasActive;
             lock (renderSync)
             {
                 if (!IsActive)
@@ -222,13 +268,16 @@ namespace ValleyRain.Cli.Tui
 
                 IsActive = false;
                 running = false;
+                editorWasActive = editorActive;
                 Log.EntryWritten -= OnLogEntry;
                 Terminal.Sink = null;
                 input.Stop();
                 screen.Exit();
             }
 
-            DumpTail(12);
+            // While the external editor owns the terminal, printing the log tail would corrupt it.
+            if (!editorWasActive)
+                DumpTail(12);
         }
 
         /// <summary>
@@ -322,6 +371,10 @@ namespace ValleyRain.Cli.Tui
                     statusUntilMs = long.MaxValue;
                 }
 
+                string? editorPath = Interlocked.Exchange(ref pendingEditorPath, null);
+                if (editorPath != null && running)
+                    RunEditorExclusive(editorPath);
+
                 if (exitToConsole)
                 {
                     StopToConsole();
@@ -330,6 +383,43 @@ namespace ValleyRain.Cli.Tui
 
                 Thread.Sleep(80);
             }
+        }
+
+        private static void RunEditorExclusive(string relative)
+        {
+            lock (renderSync)
+            {
+                if (!running)
+                    return;
+                screen.ClearSelection();
+                input.Stop();
+                screen.Exit();
+                editorActive = true;
+            }
+
+            string message;
+            bool ok;
+            try
+            {
+                ok = TextEditorLauncher.RunTui(InstanceContext.Root, relative, out message, () => running);
+            }
+            finally
+            {
+                lock (renderSync)
+                {
+                    editorActive = false;
+                    if (running)
+                    {
+                        screen.Enter();
+                        input.Start();
+                        screen.Invalidate();
+                    }
+                }
+            }
+
+            overlay = Overlay.None;
+            status = ok ? message : "文本编辑器：" + message;
+            statusUntilMs = Environment.TickCount64 + 5000;
         }
 
         private static void Render()
@@ -395,6 +485,8 @@ namespace ValleyRain.Cli.Tui
                 DrawPluginConfig(rows, width, height);
             else if (overlay == Overlay.PluginInstall)
                 DrawPluginInstall(rows, width, height);
+            else if (overlay == Overlay.ModInstall)
+                DrawModInstall(rows, width, height);
 
             if (overlay == Overlay.Help)
                 DrawHelp(rows, width, height);
@@ -422,6 +514,15 @@ namespace ValleyRain.Cli.Tui
                 rows[inputRow] = TuiText.Fit(installPrompt + installText, width);
                 showCursor = true;
                 cursorColumn = Math.Min(width - 1, Style.VisibleWidth(installPrompt) + Style.VisibleWidth(installText));
+            }
+
+            if (overlay == Overlay.ModInstall)
+            {
+                string modPrompt = Style.Paint("mod", Style.Bold, Style.Cyan) + Style.Paint("> ", Style.Gray);
+                string modText = TuiText.Truncate(modInstallText, Math.Max(1, width - Style.VisibleWidth(modPrompt) - 2));
+                rows[inputRow] = TuiText.Fit(modPrompt + modText, width);
+                showCursor = true;
+                cursorColumn = Math.Min(width - 1, Style.VisibleWidth(modPrompt) + Style.VisibleWidth(modText));
             }
 
             if (settingsEditing)
@@ -474,7 +575,7 @@ namespace ValleyRain.Cli.Tui
             sb.Append(Style.Paint("  │  ", Style.Gray));
             sb.Append(Style.Paint("内存 ", Style.Gray)).Append(Style.Paint(MemoryMb(), Style.BrightWhite));
 
-            string right = Style.Paint("F1 帮助 · F2 插件 · F7 mods · F3 设置 · F5 存档 · F6 CLI 模式 ", Style.Gray);
+            string right = Style.Paint("F1 帮助 · F2 插件 · F3 设置 · F5 存档 · F6 CLI · F7 WebUI · F8 mods ", Style.Gray);
             int rightWidth = Style.VisibleWidth(right);
             return TuiText.Fit(sb.ToString(), Math.Max(0, width - rightWidth)) + right;
         }
@@ -542,17 +643,18 @@ namespace ValleyRain.Cli.Tui
             string hints = overlay switch
             {
                 Overlay.Plugins => "↑↓ 选择 · Enter/e 启用禁用 · r 热重载 · l 日志 · c 配置 · i 安装 · d 删除 · Esc 返回",
-                Overlay.Mods => "↑↓ 选择 · Enter/e 启用禁用 · l 日志 · d 依赖图 · Esc 返回 · F7 关闭",
+                Overlay.Mods => "↑↓ 选择 · Enter/e 启用禁用 · i 安装 mod · l 日志 · d 依赖图 · Esc 返回 · F8 关闭",
                 Overlay.PluginLogs => "↑↓/PgUp/PgDn 滚动 · Home/End 首尾 · Esc 返回",
                 Overlay.PluginConfig => "↑↓ 选择 · Enter 修改 · Esc 返回插件页",
                 Overlay.PluginInstall => "输入本地路径或 http(s) 链接 · Enter 安装 · Esc 返回插件页",
-                Overlay.Settings => "↑↓ 选择 · Enter 修改/切换 · / 搜索 · Esc 清除过滤/返回 · F2 插件",
+                Overlay.ModInstall => "输入 Nexus 尾号（如 19508）、Nexus 页面链接或 Nexus:123 / CurseForge:123 · Enter 安装 · Esc 返回",
+                Overlay.Settings => "Tab/←→ 切换标签 · ↑↓ 选择 · Enter/再次点击 修改 · / 搜索 · 左键拖选/右键复制 · Esc 返回",
                 Overlay.Saves => "↑↓ 选择 · Enter 设为启动世界 · b 备份 · d 删除 · r 刷新 · Esc 返回",
                 _ => focus switch
                 {
-                    Focus.Players => "↑↓ 选择 · Enter 操作 · Esc 回到输入 · F4 切换面板 · F6 CLI 模式 · F1 帮助",
-                    Focus.Logs => "↑↓ 滚动 · PgUp/PgDn 翻页 · Home/End 首尾 · f 过滤级别 · Esc 回到输入",
-                    _ => "Enter 执行 · Tab 补全 · ↑↓ 历史 · Esc 清空 · F4 切换面板 · F6 CLI 模式 · F1 帮助"
+                    Focus.Players => "↑↓ 选择 · Enter 操作 · Esc 回到输入 · F4 切换面板 · F6 CLI · F7 WebUI · F1 帮助",
+                    Focus.Logs => "↑↓ 滚动 · PgUp/PgDn 翻页 · Home/End 首尾 · f 过滤级别 · F7 WebUI · Esc 回到输入",
+                    _ => "Enter 执行 · Tab 补全 · F7 WebUI · F9 编辑器 · F6 CLI · 左键拖选/右键复制"
                 }
             };
 
@@ -573,29 +675,26 @@ namespace ValleyRain.Cli.Tui
             string[] lines =
             {
                 "快捷键",
-                "  F1           打开 / 关闭本帮助",
-                "  F2           插件管理页（启用/禁用、热重载、删除）",
-                "  F3           设置页（网络 / 世界与主机 / 日志与模拟 / 插件配置 / 备份，支持 / 搜索）",
-                "  F4           切换焦点：输入行 → 玩家 → 日志",
-                "  F5           存档页（切换启动世界、立即备份、删除存档）",
-                "  F6           切换界面模式（TUI 模式 ⇄ CLI 模式），服务器不中断",
-                "  F7           SMAPI mod 管理页（启停、依赖、日志）",
-                "  Esc          关闭浮层 / 回到输入行",
-                "  Ctrl+L       重绘屏幕",
-                "  Ctrl+C       保存并退出服务端",
+                "  F1 帮助   F2 插件页   F3 设置页   F4 切换焦点   F5 存档页",
+                "  F6 TUI⇄CLI   F7 打开 WebUI   F8 SMAPI mod 页   F9 文本编辑器",
+                "  Ctrl+L 重绘屏幕   Ctrl+C 保存并退出服务端",
                 "",
                 "输入行",
                 "  Enter 执行   Tab 补全   ↑/↓ 历史   Ctrl+U 清空   Ctrl+W 删除单词",
                 "  命令：plugins … 管理插件，config set <键> <值> 修改设置",
+                "  内置文本编辑器：输入 edit [文件]（默认 config.json），或按 F9 编辑 config.json",
                 "",
-                "玩家面板",
-                "  ↑/↓ 选择玩家   Enter 打开操作菜单   Esc 回到输入",
+                "面板",
+                "  玩家：↑/↓ 选择   Enter 操作   Esc 回输入",
+                "  日志：↑/↓ 滚动   PgUp/PgDn 翻页   Home/End 首尾   f 过滤级别",
                 "",
-                "日志面板",
-                "  ↑/↓ 逐行滚动   PgUp/PgDn 翻页   Home/End 首尾   f 切换级别过滤",
+                "设置页",
+                "  Tab / ←→ / 数字 1-6 或点击标签切换分类   ↑/↓ 选择   Enter 或再次点击修改   / 全局搜索",
                 "",
                 "鼠标",
-                "  点击面板切换焦点   点击玩家行选中   在日志区滚轮翻动",
+                "  点击面板切换焦点 / 点击玩家行 / 日志区滚轮",
+                "  左键按住拖选任意文字，右键复制选区；无选区时右键复制当前命令行/所在行",
+                "  设置页：点击标签切换分类，点击条目选中，再次点击或 Enter 修改",
                 "",
                 "提示：命令与游戏内聊天使用同一套注册表，按 Enter 后在大厅线程执行。"
             };
@@ -831,7 +930,7 @@ namespace ValleyRain.Cli.Tui
                 lines.Add(Style.Paint("  没有可显示的 SMAPI mod。", Style.Gray));
                 lines.Add("");
                 lines.Add(Style.Paint("  目录结构：mods/<Mod>/manifest.json + EntryDll", Style.Gray));
-                lines.Add(Style.Paint("  重启服务端后会自动加载；mods list / mods deps 可查看结果。", Style.Gray));
+                lines.Add(Style.Paint("  按 i 可输入 Nexus 尾号（如 19508）或页面链接安装；重启服务端后生效。", Style.Gray));
                 return lines;
             }
 
@@ -877,15 +976,42 @@ namespace ValleyRain.Cli.Tui
 
         private static void DrawSettingsPage(string[] rows, int width, int height, TuiData.Snapshot snapshot)
         {
-            int top = 3;
+            int top = 4;
             int bottom = height - 4;
             int contentHeight = Math.Max(1, bottom - top + 1);
+
+            settingsTabHits.Clear();
+            settingsRowHits.Clear();
+            settingsTabIndex = Math.Clamp(settingsTabIndex, 0, Math.Max(0, SettingsTabs.Length - 1));
 
             IReadOnlyList<SettingSnapshot> all = snapshot.Settings;
             IReadOnlyList<SettingSnapshot> settings = FilteredSettings(all);
             settingsIndex = Math.Clamp(settingsIndex, 0, Math.Max(0, settings.Count - 1));
             if (settingsIndex >= settings.Count)
                 settingsIndex = 0;
+
+            // 标签栏（第 2 行）：记录每个标签的可见列范围，供鼠标点击命中使用。
+            var tabBar = new StringBuilder();
+            tabBar.Append("  ");
+            int cursor = 2;
+            for (int t = 0; t < SettingsTabs.Length; t++)
+            {
+                if (t > 0)
+                {
+                    tabBar.Append(Style.Paint("│", Style.Gray));
+                    cursor++;
+                }
+
+                string label = $" {SettingsTabs[t].ShortLabel} ";
+                int labelWidth = Style.VisibleWidth(label);
+                bool active = t == settingsTabIndex && string.IsNullOrWhiteSpace(settingsFilter);
+                tabBar.Append(active
+                    ? Style.Paint(label, Reverse, Style.Bold)
+                    : Style.Paint(label, t == settingsTabIndex ? Style.Cyan : Style.Gray));
+                settingsTabHits.Add((cursor, cursor + labelWidth - 1, t));
+                cursor += labelWidth;
+            }
+            rows[2] = TuiText.Fit(tabBar.ToString(), width);
 
             SettingSnapshot? selected = settings.Count > 0 ? settings[settingsIndex] : null;
             string hint = selected == null || string.IsNullOrWhiteSpace(selected.Hint)
@@ -894,15 +1020,19 @@ namespace ValleyRain.Cli.Tui
 
             int hotCount = settings.Count(setting => !setting.NeedsRestart && setting.Kind != SettingKind.ReadOnly);
             int restartCount = settings.Count(setting => setting.NeedsRestart);
+            string title = string.IsNullOrWhiteSpace(settingsFilter)
+                ? SettingsTabs.Length > 0 ? SettingsTabs[settingsTabIndex].Title : "设置"
+                : "全局搜索";
             string summary = string.IsNullOrWhiteSpace(settingsFilter)
                 ? $"{settings.Count} 项 · 热生效 {hotCount} · 需重启 {restartCount}"
                 : $"{settings.Count}/{all.Count} 项 · 过滤「{settingsFilter}」";
 
-            rows[2] = TuiText.Fit(
-                "  " + Style.Paint("设置", Style.Bold, Style.BrightWhite)
+            rows[3] = TuiText.Fit(
+                "  " + Style.Paint(title, Style.Bold, Style.BrightWhite)
                 + Style.Paint($"  {summary}{hint}", Style.Gray), width);
 
             var lines = new List<string>();
+            var lineSettings = new List<int>();
             string? group = null;
             int selectedLine = 0;
             for (int i = 0; i < settings.Count; i++)
@@ -912,36 +1042,44 @@ namespace ValleyRain.Cli.Tui
                 {
                     group = setting.Group;
                     lines.Add("");
+                    lineSettings.Add(-1);
                     lines.Add("  " + Style.Paint("[" + group + "]", Style.Bold, Style.Cyan));
+                    lineSettings.Add(-1);
                 }
 
-                string restart = setting.NeedsRestart ? " " + Style.Paint("需重启", Style.BrightRed) : "";
+                string restartTag = setting.NeedsRestart ? " " + Style.Paint("需重启", Style.BrightRed) : "";
                 string readOnly = setting.Kind == SettingKind.ReadOnly ? " " + Style.Paint("只读", Style.Gray) : "";
                 string label = TuiText.Fit(setting.Label, 26);
                 string value = TuiText.Fit(DisplayValue(setting), 22);
-                string text = $"  {label} {value}{readOnly}{restart}";
+                string text = $"  {label} {value}{readOnly}{restartTag}";
 
                 if (i == settingsIndex)
                 {
                     selectedLine = lines.Count;
-                    text = Style.Paint($"▶ {label} {value}", Reverse, Style.Bold) + readOnly + restart;
+                    text = Style.Paint($"▶ {label} {value}", Reverse, Style.Bold) + readOnly + restartTag;
                 }
 
                 lines.Add(text);
+                lineSettings.Add(i);
             }
 
             if (settings.Count == 0)
+            {
                 lines.Add(Style.Paint(
                     all.Count == 0
                         ? "  设置尚未就绪（世界仍在启动）。"
                         : "  没有匹配的设置项：按 / 修改关键词，Esc 清除过滤。",
                     Style.Gray));
+                lineSettings.Add(-1);
+            }
 
             int scroll = Math.Clamp(selectedLine - contentHeight / 2, 0, Math.Max(0, lines.Count - contentHeight));
             for (int i = 0; i < contentHeight; i++)
             {
                 int index = scroll + i;
                 rows[top + i] = TuiText.Fit(index < lines.Count ? lines[index] : "", width);
+                if (index < lines.Count && lineSettings[index] >= 0)
+                    settingsRowHits[top + i] = lineSettings[index];
             }
         }
 
@@ -1203,6 +1341,8 @@ namespace ValleyRain.Cli.Tui
                 return;
             }
 
+            screen.ClearSelection();
+
             if (ev.Key == TuiKey.Function && ev.FunctionNumber == 1)
             {
                 if (overlay != Overlay.Help)
@@ -1249,7 +1389,19 @@ namespace ValleyRain.Cli.Tui
 
             if (ev.Key == TuiKey.Function && ev.FunctionNumber == 7)
             {
+                OpenInstanceWebUi();
+                return;
+            }
+
+            if (ev.Key == TuiKey.Function && ev.FunctionNumber == 8)
+            {
                 TogglePage(Overlay.Mods);
+                return;
+            }
+
+            if (ev.Key == TuiKey.Function && ev.FunctionNumber == 9)
+            {
+                OpenEditorInTui("config.json");
                 return;
             }
 
@@ -1312,6 +1464,12 @@ namespace ValleyRain.Cli.Tui
             if (overlay == Overlay.PluginInstall)
             {
                 HandlePluginInstallKeys(ev);
+                return;
+            }
+
+            if (overlay == Overlay.ModInstall)
+            {
+                HandleModInstallKeys(ev);
                 return;
             }
 
@@ -1664,6 +1822,10 @@ namespace ValleyRain.Cli.Tui
                         case 'd':
                             ShowSelectedModDependencies(mods);
                             return;
+                        case 'i':
+                            modInstallText = "";
+                            overlay = Overlay.ModInstall;
+                            return;
                     }
                     return;
             }
@@ -1998,6 +2160,56 @@ namespace ValleyRain.Cli.Tui
             }
         }
 
+        private static void DrawModInstall(string[] rows, int width, int height)
+        {
+            var lines = new List<string>
+            {
+                Style.Paint("  输入 Nexus mod 尾号（如 19508）或页面链接，按 Enter 安装对应 mod。", Style.Gray),
+                Style.Paint("  也支持 Nexus:19508 / CurseForge:123 显式指定来源。", Style.Gray),
+                "",
+                Style.Paint("  · 例：https://www.nexusmods.com/stardewvalley/mods/19508 的尾号就是 19508。", Style.Gray),
+                Style.Paint("  · 下载与安装由 mod 市场后台完成，结果见日志区；重启服务端后生效。", Style.Gray),
+                Style.Paint("  · CurseForge 数字 ID 请加 CurseForge: 前缀，避免与 Nexus 尾号混淆。", Style.Gray),
+                "",
+                Style.Paint("  Esc 取消", Style.Gray)
+            };
+            DrawBox(rows, width, height, "安装 mod（Nexus 尾号 / 链接）", lines);
+        }
+
+        private static void HandleModInstallKeys(TuiInputEvent ev)
+        {
+            switch (ev.Key)
+            {
+                case TuiKey.Escape:
+                    modInstallText = "";
+                    overlay = Overlay.Mods;
+                    return;
+
+                case TuiKey.Enter:
+                    if (string.IsNullOrWhiteSpace(modInstallText))
+                        return;
+                    string spec = modInstallText.Trim();
+                    modInstallText = "";
+                    SubmitCommand($"mods install {Quote(spec)}", $"已提交：安装 mod {spec}（结果见日志）");
+                    return;
+
+                case TuiKey.Backspace:
+                    if (modInstallText.Length > 0)
+                        modInstallText = modInstallText[..^1];
+                    return;
+
+                case TuiKey.Character:
+                    if (!char.IsControl(ev.Character))
+                        modInstallText += ev.Character;
+                    return;
+
+                case TuiKey.Control:
+                    if (ev.Character == 'U')
+                        modInstallText = "";
+                    return;
+            }
+        }
+
         private static string UnquoteJson(string value)
         {
             string text = value ?? "";
@@ -2050,6 +2262,14 @@ namespace ValleyRain.Cli.Tui
                 case TuiKey.End:
                     settingsIndex = Math.Max(0, settings.Count - 1);
                     return;
+                case TuiKey.Tab:
+                case TuiKey.Right:
+                    SwitchSettingsTab(settingsTabIndex + 1);
+                    return;
+                case TuiKey.BackTab:
+                case TuiKey.Left:
+                    SwitchSettingsTab(settingsTabIndex - 1);
+                    return;
                 case TuiKey.Escape:
                     if (!string.IsNullOrWhiteSpace(settingsFilter))
                     {
@@ -2068,22 +2288,63 @@ namespace ValleyRain.Cli.Tui
                         settingsSearching = true;
                         settingsSearchText = settingsFilter;
                     }
+                    else if (ev.Character >= '1' && ev.Character <= '9')
+                    {
+                        int tab = ev.Character - '1';
+                        if (tab < SettingsTabs.Length)
+                            SwitchSettingsTab(tab);
+                    }
                     return;
             }
         }
 
-        /// <summary>Filters the settings page by key, label or group; the list stays live while typing.</summary>
+        private static void SwitchSettingsTab(int index)
+        {
+            if (SettingsTabs.Length == 0)
+                return;
+
+            int next = ((index % SettingsTabs.Length) + SettingsTabs.Length) % SettingsTabs.Length;
+            if (next == settingsTabIndex && string.IsNullOrWhiteSpace(settingsFilter))
+                return;
+
+            settingsTabIndex = next;
+            settingsIndex = 0;
+            settingsFilter = "";
+            settingsSearchText = "";
+            settingsSearching = false;
+            settingsEditing = false;
+            settingsEditText = "";
+        }
+
+        private static bool GroupBelongsToTab(string group, int tabIndex)
+        {
+            if (tabIndex == SettingsTabs.Length - 1)
+            {
+                bool known = SettingsTabs.Any(tab => tab.Groups.Contains(group, StringComparer.Ordinal));
+                if (!known)
+                    return true;
+            }
+            return SettingsTabs[tabIndex].Groups.Contains(group, StringComparer.Ordinal);
+        }
+
+        /// <summary>Filters by the active tab, or across every tab while a search filter is active.</summary>
         private static IReadOnlyList<SettingSnapshot> FilteredSettings(IReadOnlyList<SettingSnapshot> settings)
         {
-            if (string.IsNullOrWhiteSpace(settingsFilter))
+            if (!string.IsNullOrWhiteSpace(settingsFilter))
+            {
+                string filter = settingsFilter.Trim();
+                return settings
+                    .Where(setting => setting.Key.Contains(filter, StringComparison.OrdinalIgnoreCase)
+                                   || setting.Label.Contains(filter, StringComparison.OrdinalIgnoreCase)
+                                   || setting.Group.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+            }
+
+            if (SettingsTabs.Length == 0)
                 return settings;
 
-            string filter = settingsFilter.Trim();
-            return settings
-                .Where(setting => setting.Key.Contains(filter, StringComparison.OrdinalIgnoreCase)
-                               || setting.Label.Contains(filter, StringComparison.OrdinalIgnoreCase)
-                               || setting.Group.Contains(filter, StringComparison.OrdinalIgnoreCase))
-                .ToList();
+            settingsTabIndex = Math.Clamp(settingsTabIndex, 0, SettingsTabs.Length - 1);
+            return settings.Where(setting => GroupBelongsToTab(setting.Group, settingsTabIndex)).ToList();
         }
 
         private static void HandleSettingsSearchKeys(TuiInputEvent ev)
@@ -2235,32 +2496,46 @@ namespace ValleyRain.Cli.Tui
             int row = ev.MouseY - 1;
             int column = ev.MouseX - 1;
 
-            if (overlay == Overlay.Plugins || overlay == Overlay.Settings || overlay == Overlay.Saves)
+            // 右键：复制拖选内容；没有选区时复制当前命令行（输入行为空则复制鼠标所在行）。
+            if (ev.MouseButton == 2)
             {
-                if (ev.MouseButton == 64 || ev.MouseButton == 65)
-                {
-                    int delta = ev.MouseButton == 64 ? -1 : 1;
-                    if (overlay == Overlay.Plugins)
-                    {
-                        pluginIndex = Math.Max(0, pluginIndex + delta);
-                        pluginDeleteConfirm = "";
-                    }
-                    else if (overlay == Overlay.Settings)
-                    {
-                        settingsIndex = Math.Max(0, settingsIndex + delta);
-                    }
-                    else
-                    {
-                        savesIndex = Math.Max(0, savesIndex + delta);
-                        savesDeleteConfirm = "";
-                    }
-                }
+                if (ev.MousePressed && !ev.MouseMotion)
+                    CopyFromScreen(row, column);
+                return;
+            }
+
+            // 左键按住拖动：扩展文本选区。
+            if (ev.MouseMotion && ev.MouseButton == 0)
+            {
+                screen.DragSelection(row, column);
                 return;
             }
 
             if (ev.MouseButton == 64 || ev.MouseButton == 65)
             {
-                if (row >= 3 && row <= screen.Height - 4)
+                if ((overlay == Overlay.Settings && (settingsEditing || settingsSearching)) ||
+                    (overlay == Overlay.PluginConfig && pluginConfigEditing))
+                {
+                    return;
+                }
+
+                int delta = ev.MouseButton == 64 ? -1 : 1;
+                if (overlay == Overlay.Plugins)
+                {
+                    pluginIndex = Math.Max(0, pluginIndex + delta);
+                    pluginDeleteConfirm = "";
+                }
+                else if (overlay == Overlay.Settings)
+                {
+                    IReadOnlyList<SettingSnapshot> items = FilteredSettings(TuiData.Current.Settings);
+                    settingsIndex = Math.Clamp(settingsIndex + delta, 0, Math.Max(0, items.Count - 1));
+                }
+                else if (overlay == Overlay.Saves)
+                {
+                    savesIndex = Math.Max(0, savesIndex + delta);
+                    savesDeleteConfirm = "";
+                }
+                else if (row >= 3 && row <= screen.Height - 4)
                 {
                     focus = Focus.Logs;
                     if (ev.MouseButton == 64)
@@ -2271,8 +2546,40 @@ namespace ValleyRain.Cli.Tui
                 return;
             }
 
-            if (!ev.MousePressed)
+            if (ev.MouseButton != 0 || !ev.MousePressed)
                 return;
+
+            screen.BeginSelection(row, column);
+
+            if (settingsEditing || settingsSearching)
+                return;
+
+            if (overlay == Overlay.Settings)
+            {
+                if (row == 2)
+                {
+                    foreach ((int start, int end, int index) in settingsTabHits)
+                    {
+                        if (column >= start && column <= end)
+                        {
+                            SwitchSettingsTab(index);
+                            return;
+                        }
+                    }
+                    return;
+                }
+
+                if (settingsRowHits.TryGetValue(row, out int hitIndex))
+                {
+                    if (hitIndex != settingsIndex)
+                    {
+                        settingsIndex = hitIndex;
+                        return;
+                    }
+                    BeginSettingEdit(FilteredSettings(TuiData.Current.Settings));
+                }
+                return;
+            }
 
             if (overlay != Overlay.None)
             {
@@ -2305,6 +2612,66 @@ namespace ValleyRain.Cli.Tui
             }
         }
 
+        private static void CopyFromScreen(int row, int column)
+        {
+            string text = screen.GetSelectedText();
+            if (string.IsNullOrEmpty(text))
+                text = buffer.Length > 0 ? buffer.ToString() : screen.GetRowText(row).TrimEnd();
+
+            if (string.IsNullOrEmpty(text))
+            {
+                status = "没有可复制的文本。";
+                statusUntilMs = Environment.TickCount64 + 2500;
+                return;
+            }
+
+            if (TuiClipboard.TrySetText(text))
+            {
+                string preview = text.Replace("\r", "").Replace("\n", " ⏎ ");
+                if (preview.Length > 40)
+                    preview = preview[..40] + "…";
+                status = "已复制：" + preview;
+            }
+            else
+            {
+                status = "复制失败：无法写入剪贴板。";
+            }
+            statusUntilMs = Environment.TickCount64 + 3000;
+        }
+
+        private static void OpenEditorInTui(string requestedPath)
+        {
+            if (!TextEditorLauncher.TryResolveFile(InstanceContext.Root, requestedPath, out string relative, out _, out string error))
+            {
+                status = error;
+                statusUntilMs = Environment.TickCount64 + 5000;
+                return;
+            }
+
+            // The render loop runs the editor outside renderSync so TuiApp.Stop() never blocks on it.
+            overlay = Overlay.None;
+            pendingEditorPath = relative;
+            status = "正在打开内置文本编辑器：" + relative;
+            statusUntilMs = Environment.TickCount64 + 5000;
+        }
+
+        private static void OpenInstanceWebUi()
+        {
+            if (!RemoteApi.IsRunning || string.IsNullOrWhiteSpace(RemoteApi.BrowserUrl))
+            {
+                status = "WebUI 未启用（Remote.Enabled=false 或尚未启动）。";
+                statusUntilMs = Environment.TickCount64 + 5000;
+                return;
+            }
+
+            string url = RemoteApi.BrowserUrl;
+            if (WebUiLauncher.Open(url, out string error))
+                status = "已打开 WebUI：" + url;
+            else
+                status = "打开浏览器失败：" + error;
+            statusUntilMs = Environment.TickCount64 + 5000;
+        }
+
         // ---------------------------------------------------------------- command line
 
         private static void Submit()
@@ -2314,6 +2681,14 @@ namespace ValleyRain.Cli.Tui
 
             if (line.Length == 0)
                 return;
+
+            if (line.Equals("edit", StringComparison.OrdinalIgnoreCase) ||
+                line.StartsWith("edit ", StringComparison.OrdinalIgnoreCase))
+            {
+                string target = line.Length > 4 ? line[4..].Trim().Trim('"') : "config.json";
+                OpenEditorInTui(target);
+                return;
+            }
 
             if (history.Count == 0 || history[^1] != line)
             {

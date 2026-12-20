@@ -1,6 +1,13 @@
 // ValleyRain WebUI — vanilla SPA built on UI Moments design tokens and interaction patterns.
 
 /* ------------------------------------------------------------------ helpers */
+// Panel-hosted WebUI lives under /i/<id>/; resolve API/wiki URLs against that prefix.
+const APP_BASE = (() => {
+  const match = location.pathname.match(/^\/i\/[^/]+/);
+  return match ? match[0] : '';
+})();
+const url = (path) => (APP_BASE && String(path).startsWith('/') ? APP_BASE + path : path);
+
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
@@ -61,7 +68,7 @@ class ApiError extends Error {
 }
 
 const S = {
-  token: localStorage.getItem('vr.token') || '',
+  token: localStorage.getItem('vr.token') || localStorage.getItem('vr.panel.token') || '',
   page: 'dashboard',
   overview: null,
   access: null,
@@ -103,7 +110,7 @@ async function api(path, { method = 'GET', body = null, timeout = 20000 } = {}) 
 
   let response;
   try {
-    response = await fetch(path, {
+    response = await fetch(url(path), {
       method,
       headers,
       body: body !== null ? JSON.stringify(body) : undefined,
@@ -309,7 +316,7 @@ function setConnection(ok) {
 
 const PAGE_LABELS = {
   dashboard: '概览', console: '控制台', logs: '日志', plugins: '插件', mods: 'SMAPI mod',
-  wiki: 'Wiki', manage: '服务器管理', settings: '设置'
+  editor: '文本编辑器', wiki: 'Wiki', manage: '服务器管理', settings: '设置', about: '关于'
 };
 
 function go(page) {
@@ -851,6 +858,16 @@ function viewDashboard(root) {
       </div>
     </div>
 
+    <div class="card" id="offline-banner" hidden style="margin-bottom:14px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <div>
+          <div class="card-title">服务端未启动（离线 WebUI）</div>
+          <div class="card-sub">仍可管理配置、mod、插件、日志、存档与备份；启动服务端后自动恢复实时控制。</div>
+        </div>
+        <button class="btn primary" id="dash-start">启动服务端</button>
+      </div>
+    </div>
+
     <div class="grid stat-grid">
       ${statCard('在线玩家', 'st-online', 'st-online-u', 'st-online-f')}
       ${statCard('平均 Tick', 'st-tick', 'st-tick-u', 'st-tick-f')}
@@ -911,6 +928,8 @@ function viewDashboard(root) {
         <button class="btn primary" type="submit">发送</button>
       </form>
     </div>`;
+
+  $('#dash-start')?.addEventListener('click', (event) => serverAction('start', event.currentTarget));
 
   $('#dash-refresh').addEventListener('click', async (event) => {
     const btn = event.currentTarget;
@@ -1038,6 +1057,8 @@ async function serverAction(action, button) {
 }
 
 function updateDashboard(data) {
+  const offlineBanner = $('#offline-banner');
+  if (offlineBanner) offlineBanner.hidden = !data.offline;
   animateNumber('#st-online', data.playersOnline);
   setText('#st-online-u', ` / ${data.maxPlayers}`);
   setText('#st-online-f', `上限 ${data.maxPlayers}`);
@@ -1737,7 +1758,7 @@ async function downloadLogFile() {
   const button = $('#logs-download');
   setBusy(button, true);
   try {
-    const response = await fetch(`/api/logs/download?name=${encodeURIComponent(name)}`, {
+    const response = await fetch(url(`/api/logs/download?name=${encodeURIComponent(name)}`), {
       headers: S.token ? { 'X-Auth-Token': S.token } : {}
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -1925,7 +1946,7 @@ function viewPlugins(root) {
     if (!ok) return;
 
     try {
-      const response = await fetch('/api/plugins/upload', {
+      const response = await fetch(url('/api/plugins/upload'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/octet-stream',
@@ -2094,12 +2115,12 @@ async function loadPlugins(sender) {
     }
 
     grid.innerHTML = data.plugins.map((plugin) => {
-      const statusClass = plugin.status === 'Loaded' ? 'ok' : plugin.status === 'Disabled' ? 'muted' : 'danger';
-      const statusText = plugin.status === 'Loaded' ? '已加载' : plugin.status === 'Disabled' ? '已禁用' : '失败';
+      const statusClass = plugin.status === 'Loaded' ? 'ok' : plugin.status === 'Disabled' ? 'muted' : plugin.status === 'Stopped' ? 'muted' : 'danger';
+      const statusText = plugin.status === 'Loaded' ? '已加载' : plugin.status === 'Disabled' ? '已禁用' : plugin.status === 'Stopped' ? '未启动' : '失败';
       const permissions = (plugin.permissions || []).map((item) => `<span class="badge muted">${esc(item)}</span>`).join(' ') || '<span class="muted">—</span>';
-      const toggle = plugin.status === 'Loaded'
-        ? `<button class="btn sm" data-action="disable" data-name="${esc(plugin.name)}">禁用</button>`
-        : `<button class="btn sm" data-action="enable" data-name="${esc(plugin.name)}">启用</button>`;
+      const toggle = plugin.status === 'Disabled'
+        ? `<button class="btn sm" data-action="enable" data-name="${esc(plugin.name)}">启用</button>`
+        : `<button class="btn sm" data-action="disable" data-name="${esc(plugin.name)}">禁用</button>`;
       const error = plugin.error ? `<div class="plugin-error">${esc(plugin.error)}</div>` : '';
       const description = plugin.description ? `<div class="plugin-meta">${esc(plugin.description)}</div>` : '';
       const commands = (plugin.commands || []).length
@@ -2203,7 +2224,7 @@ function viewMods(root) {
           <span class="card-title">mod 市场</span>
           <span class="card-sub" id="mods-market-state">—</span>
         </div>
-        <div class="hint" id="mods-market-hint">Forge 与 Nexus 目录都由 Actions 每 6 小时更新，浏览、搜索、翻页不需要 API Key；安装 Nexus mod 需要一个免费的 Nexus API Key。NXM 链接只免除 Premium 限制，不能替代 API Key。安装/更新后需重启服务端生效。</div>
+        <div class="hint" id="mods-market-hint">Forge 与 Nexus 目录都由 Actions 每 6 小时更新，浏览、搜索、翻页不需要 API Key；安装 Nexus mod 需要免费的 Nexus API Key（只用于读取 mod 与文件列表），实际下载会自动打开内置 Nexus 浏览器模拟点击 Manual / Slow download，无需 Premium。首次使用请先点 Nexus 页的「Nexus 登录」完成网页登录。安装/更新后需重启服务端生效。</div>
 
         <div class="market-link-card">
           <div class="card-head" style="margin-bottom:8px">
@@ -2211,7 +2232,7 @@ function viewMods(root) {
             <span class="card-sub">按 ID、NXM 或签名直链安装目录里没有的 mod</span>
           </div>
           <div class="row-inline">
-            <input class="input" id="mods-market-direct" placeholder="CurseForge ID / 页面链接，或 Nexus:12345" style="flex:1;min-width:220px">
+            <input class="input" id="mods-market-direct" placeholder="Nexus 尾号（如 19508）、Nexus 链接 / CurseForge:123" style="flex:1;min-width:220px">
             <button class="btn ghost" id="mods-market-install-direct">按 ID 安装</button>
           </div>
           <div class="row-inline">
@@ -2219,10 +2240,10 @@ function viewMods(root) {
             <button class="btn ghost" id="mods-market-install-nxm">安装 NXM</button>
           </div>
           <div class="row-inline" style="margin-bottom:0">
-            <input class="input" id="mods-market-direct-url" placeholder="Nexus 签名直链（...zip?md5=…&expires=…&user_id=…）" style="flex:1;min-width:300px;font-family:var(--f-mono);font-size:12px">
+            <input class="input" id="mods-market-direct-url" placeholder="Nexus 签名直链（...zip / .7z / .rar?md5=…&expires=…&user_id=…）" style="flex:1;min-width:300px;font-family:var(--f-mono);font-size:12px">
             <button class="btn ghost" id="mods-market-install-url">安装直链</button>
           </div>
-          <div class="hint" style="margin-top:8px">NXM：在 N 网文件页点「Mod Manager Download」复制链接；NXM 只解决免费账号的下载授权，仍需在「市场设置」填写免费 Nexus API Key。<br>签名直链：在 N 网文件页右键「Download」→「复制链接地址」，免 API Key，只支持 .zip，链接会过期。</div>
+          <div class="hint" style="margin-top:8px">按 ID 安装：直接输入 N 网尾号（如 <code>19508</code>，对应 <code>nexusmods.com/stardewvalley/mods/19508</code>）或 Nexus 页面链接即可安装 Nexus mod；CurseForge 数字 ID 请写成 <code>CurseForge:123</code>。<br>NXM：在 N 网文件页点「Mod Manager Download」复制链接；NXM 只解决免费账号的下载授权，仍需在「市场设置」填写免费 Nexus API Key。<br>签名直链：在 N 网文件页右键「Download」→「复制链接地址」，免 API Key，支持 .zip / .7z / .rar，链接会过期。<br>自动模拟点击：配置免费 Nexus API Key 后直接点卡片上的「安装 / 更新」，会自动打开内置浏览器完成网页登录（首次）并点击下载，无需 Premium、也不用手动复制链接。</div>
         </div>
 
         <div class="hint" id="mods-market-server-hint" style="margin-top:10px">
@@ -2287,6 +2308,7 @@ function viewMods(root) {
             </select>
             <button class="btn" id="mods-market-nexus-search">搜索</button>
             <button class="btn ghost" id="mods-market-nexus-sync">同步目录</button>
+            <button class="btn ghost" id="mods-market-nexus-login" title="在服务器桌面打开内置 Nexus 浏览器窗口登录 N 网（登录状态会保留，下载会自动模拟点击）">Nexus 登录</button>
             <button class="btn ghost" data-market-update-all>全部更新</button>
           </div>
           <div class="market-grid" id="mods-market-nexus-results"></div>
@@ -2379,6 +2401,7 @@ function viewMods(root) {
   $$('[data-market-update-all]').forEach((btn) => {
     btn.addEventListener('click', (event) => modMarketUpdate('all', event.currentTarget));
   });
+  $('#mods-market-nexus-login').addEventListener('click', (event) => modMarketNexusLogin(event.currentTarget));
 
   $('#mods-market-sync').addEventListener('click', (event) => modCatalogSync(event.currentTarget));
   $('#mods-market-catalog').addEventListener('change', (event) => modCatalogSync(event.currentTarget, event.currentTarget.value));
@@ -2540,8 +2563,8 @@ function renderModsList() {
   }
 
   grid.innerHTML = mods.map((mod) => {
-    const statusClass = mod.status === 'Loaded' ? 'ok' : mod.status === 'Disabled' ? 'muted' : 'danger';
-    const statusText = mod.status === 'Loaded' ? '已加载' : mod.status === 'Disabled' ? '已禁用' : '失败';
+    const statusClass = mod.status === 'Loaded' ? 'ok' : mod.status === 'Disabled' ? 'muted' : mod.status === 'Stopped' ? 'muted' : 'danger';
+    const statusText = mod.status === 'Loaded' ? '已加载' : mod.status === 'Disabled' ? '已禁用' : mod.status === 'Stopped' ? '未启动' : '失败';
     const toggle = mod.status === 'Disabled'
       ? `<button class="btn sm" data-mod-action="enable" data-mod-id="${esc(mod.id)}">启用</button>`
       : `<button class="btn sm" data-mod-action="disable" data-mod-id="${esc(mod.id)}">禁用</button>`;
@@ -2882,14 +2905,20 @@ function switchMarketPage(key, silent) {
 let modMarketWasBusy = false;
 let modCatalogWasSyncing = false;
 let modMarketPollStarted = false;
+let modMarketPollTimer = null;
 let globalProgressState = 'hidden';
 let globalProgressTimer = null;
 
-/** Poll the market task every 2s so progress shows on any page. */
+/** Poll the market task: fast (0.7s) while busy/syncing so progress stays smooth, 2s when idle. */
 function startModMarketPolling() {
   if (modMarketPollStarted) return;
   modMarketPollStarted = true;
-  setInterval(refreshModMarketStatus, 2000);
+  const tick = async () => {
+    const status = await refreshModMarketStatus();
+    const active = !!(status && (status.busy || status.catalog?.syncing || status.catalog?.nexus?.syncing));
+    modMarketPollTimer = setTimeout(tick, active ? 700 : 2000);
+  };
+  tick();
 }
 
 /** Floating progress panel, visible on every page while a mod task runs. */
@@ -2982,7 +3011,7 @@ async function refreshModMarketStatus() {
   try {
     status = await api('/api/mods/market/status');
   } catch {
-    return;
+    return null;
   }
 
   const updates = status.updates || [];
@@ -3005,7 +3034,8 @@ async function refreshModMarketStatus() {
   setText('#mods-market-keyhint',
     `Forge ${keyState(status.sources?.curseForge, status.sources?.curseForgeBuiltIn)} · ` +
     `Nexus ${keyState(status.sources?.nexus, status.sources?.nexusBuiltIn)}${status.sources?.nexus ? '' : '（仅浏览）'} · ` +
-    `${status.lastCheckSummary || '尚未检查更新'} · 检查间隔 ${status.updateCheckHours || 0} 小时`);
+    `${status.lastCheckSummary || '尚未检查更新'} · 检查间隔 ${status.updateCheckHours || 0} 小时 · ` +
+    `Nexus 内置浏览器：${status.offline ? '服务端离线' : (status.nexusBrowser?.available ? '可用' : '不可用（需 WebView2）')}`);
   updateGlobalProgress(status);
   updateMarketProgress(status);
   setRestartBanner(status.restartPending);
@@ -3042,6 +3072,7 @@ async function refreshModMarketStatus() {
     }, 600);
   }
   modMarketWasBusy = status.busy;
+  return status;
 }
 
 /** Shows or hides the "restart to apply" banner on the mod page. */
@@ -3116,7 +3147,7 @@ function renderMarketResults(key, results) {
       : '';
     let action = '';
     if (item.requiresKey) {
-      action = '<button class="btn sm ghost" disabled title="Nexus 安装需要 API Key；免费 Key 只能读取元数据，直链下载需 Premium">需 Nexus Key</button>';
+      action = '<button class="btn sm ghost" disabled title="Nexus 安装需要免费的 API Key 读取文件列表；下载会自动用内置浏览器模拟点击完成，无需 Premium">需 Nexus Key</button>';
     } else if (!(item.installed && !item.updateAvailable)) {
       action = `<button class="btn sm primary" data-market-action="install" data-market-source="${esc(item.source)}" data-market-id="${esc(item.modId)}" data-market-name="${esc(item.name)}">${item.installed ? '更新' : '安装'}</button>`;
     }
@@ -3156,7 +3187,7 @@ function renderMarketPager(key) {
 /** Download and install one market mod; a restart is required afterwards. */
 async function modMarketInstall(source, modId, button, name) {
   if (source === 'Nexus' && !modMarketState.nexusConfigured) {
-    toast('Nexus 安装需要 API Key：先在「市场设置」里填写（免费 Key 可读元数据，直链下载需 Premium）。', 'error', 7000);
+    toast('Nexus 安装需要免费的 Nexus API Key：先在「市场设置」里填写（Key 只用于读取文件列表；下载会自动用内置浏览器模拟点击，无需 Premium）。', 'error', 8000);
     return;
   }
 
@@ -3195,8 +3226,10 @@ async function modMarketInstallDirect(button) {
     return;
   }
 
+  const cfPrefixed = value.match(/^(?:curseforge|cf)\s*:\s*(.+)$/i);
   const nexusId = parseNexusInput(value);
-  await modMarketInstall(nexusId ? 'Nexus' : 'CurseForge', nexusId || value, button);
+  await modMarketInstall(cfPrefixed ? 'CurseForge' : (nexusId ? 'Nexus' : 'CurseForge'),
+    cfPrefixed ? cfPrefixed[1].trim() : (nexusId || value), button);
   const input = $('#mods-market-direct');
   if (input) input.value = '';
 }
@@ -3253,9 +3286,28 @@ async function modMarketInstallUrl(button) {
   }
 }
 
-/** Accepts `Nexus:12345`, `nexus 12345` and nexusmods.com/stardewvalley/mods/12345 URLs. */
+/** Opens the server-side WebView2 window so the operator can log in to Nexus once. */
+async function modMarketNexusLogin(button) {
+  setBusy(button, true);
+  try {
+    const result = await api('/api/mods/market/nexus/browser', {
+      method: 'POST',
+      body: { action: 'open' },
+      timeout: 60000
+    });
+    toast(result.message || (result.ok ? '已打开 Nexus 登录窗口' : '无法打开 Nexus 登录窗口'), result.ok ? 'success' : 'error', 8000);
+    refreshModMarketStatus();
+  } catch (error) {
+    toast(error.message, 'error', 8000);
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+/** Accepts a bare Nexus tail id (19508), `Nexus:12345` and nexusmods.com/stardewvalley/mods/12345 URLs. */
 function parseNexusInput(value) {
   const text = String(value || '').trim();
+  if (/^\d+$/.test(text)) return text;
   const prefixed = text.match(/^nexus\s*:\s*(\d+)$/i);
   if (prefixed) return prefixed[1];
   const url = text.match(/nexusmods\.com\/stardewvalley\/mods\/(\d+)/i);
@@ -3727,7 +3779,7 @@ function viewBackups(root, embedded = false) {
     if (!ok) return;
 
     try {
-      const response = await fetch('/api/backups/upload', {
+      const response = await fetch(url('/api/backups/upload'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/octet-stream',
@@ -3781,7 +3833,7 @@ async function backupAction(action, name, button) {
   if (action === 'download') {
     setBusy(button, true);
     try {
-      const response = await fetch(`/api/backups/download?name=${encodeURIComponent(name)}`, {
+      const response = await fetch(url(`/api/backups/download?name=${encodeURIComponent(name)}`), {
         headers: S.token ? { 'X-Auth-Token': S.token } : {}
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -4811,7 +4863,7 @@ let wikiPage = 'index';
 
 function wikiFrameUrl(page) {
   const theme = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
-  return `/wiki/${page}.html?embed=1&theme=${theme}`;
+  return url(`/wiki/${page}.html?embed=1&theme=${theme}`);
 }
 
 function wikiPageInfo(page) {
@@ -4825,7 +4877,7 @@ function setWikiPage(page) {
   setText('#wiki-page-title', info.label);
   setText('#wiki-page-desc', info.desc);
   const standalone = $('#wiki-open-standalone');
-  if (standalone) standalone.href = `/wiki/${info.key}.html`;
+  if (standalone) standalone.href = url(`/wiki/${info.key}.html`);
   const frame = $('#wiki-frame');
   if (frame) frame.src = wikiFrameUrl(info.key);
 }
@@ -4905,6 +4957,101 @@ function viewWiki(root) {
   buildWikiToc();
 }
 
+/* ------------------------------------------------------------------ built-in text editor */
+function viewEditor(root) {
+  const saved = localStorage.getItem('vr.editor.path') || 'config.json';
+  root.innerHTML = `
+    <div class="page-head">
+      <div>
+        <h2>文本编辑器</h2>
+        <p>内置 Textm 精简版 · 打开服务端实例目录中的文本文件</p>
+      </div>
+    </div>
+    <section class="card editor-card">
+      <div class="editor-row">
+        <input class="input" id="editor-path" list="editor-file-list" placeholder="相对实例目录的文件路径，例如 config.json" value="${esc(saved)}" autocomplete="off">
+        <datalist id="editor-file-list"></datalist>
+        <button class="btn primary" id="editor-open">打开文本编辑器</button>
+        <button class="btn" id="editor-refresh-files">刷新文件</button>
+      </div>
+      <div class="hint" id="editor-result">正在读取实例文件列表…</div>
+      <div class="hint">编辑器会在运行 ValleyRain 的 Windows 机器上弹出图形窗口（<code>textm.exe --gui</code>）；若服务端没有图形环境，可在服务端 TUI 输入 <code>edit 文件路径</code> 或按 <code>F9</code> 使用终端版编辑器。进入编辑器后可按 <code>Ctrl+O</code> / <code>Alt+M</code> 浏览实例目录的其他文件。</div>
+    </section>`;
+
+  const loadFiles = async () => {
+    const result = $('#editor-result');
+    try {
+      const data = await api('/api/editor/files');
+      const files = Array.isArray(data.files) ? data.files : [];
+      const list = $('#editor-file-list');
+      if (list) {
+        list.innerHTML = files.map((file) => `<option value="${esc(file)}"></option>`).join('');
+      }
+      const input = $('#editor-path');
+      if (input && (!input.value.trim() || input.value.trim() === 'config.json') && files.length && !files.includes(input.value.trim())) {
+        input.value = files.includes('config.json') ? 'config.json' : files[0];
+      }
+      if (result) {
+        result.textContent = files.length
+          ? `实例内可编辑文本文件 ${files.length} 个（可直接输入路径或从输入框下拉列表选择）`
+          : '实例目录内暂未找到常见文本文件，可手动输入路径。';
+      }
+    } catch (error) {
+      if (result) result.textContent = '读取文件列表失败：' + error.message;
+    }
+  };
+
+  const openEditor = async (button) => {
+    const input = $('#editor-path');
+    const path = (input?.value || '').trim() || 'config.json';
+    localStorage.setItem('vr.editor.path', path);
+    setBusy(button, true);
+    try {
+      const data = await api('/api/editor/open', { method: 'POST', body: { path } });
+      const message = data.message || (data.ok ? '已打开文本编辑器' : '打开失败');
+      const result = $('#editor-result');
+      if (result) result.textContent = message;
+      toast(message, data.ok ? 'success' : 'error', 5000);
+    } catch (error) {
+      toast(error.message || '打开文本编辑器失败', 'error', 5000);
+    } finally {
+      setBusy(button, false);
+    }
+  };
+
+  $('#editor-refresh-files')?.addEventListener('click', loadFiles);
+  $('#editor-open')?.addEventListener('click', (event) => openEditor(event.currentTarget));
+  $('#editor-path')?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') openEditor($('#editor-open'));
+  });
+  loadFiles();
+}
+
+/* ------------------------------------------------------------------ about */
+function viewAbout(root) {
+  const version = S.overview?.version ? `v${esc(S.overview.version)}` : '';
+  root.innerHTML = `
+    <div class="page-head">
+      <div>
+        <h2>关于</h2>
+        <p>ValleyRain 谷雨端服务端${version ? ` · ${version}` : ''}</p>
+      </div>
+    </div>
+    <section class="card about-card">
+      <div class="about-brand">
+        <div>
+          <div class="about-title">ValleyRain</div>
+          <div class="about-sub">谷雨端服务端 · 无头多人服务器</div>
+        </div>
+      </div>
+      <div class="about-lines">
+        <p>作者：mmm</p>
+        <p>QQ群：1137018602</p>
+        <p>鸣谢：@安然的岛不叫安然 @尤希娅 (ᐡ⦁⩊⦁⸝⸝ᐡ ) @氵</p>
+      </div>
+    </section>`;
+}
+
 /* ------------------------------------------------------------------ views + boot */
 const VIEWS = {
   dashboard: viewDashboard,
@@ -4912,9 +5059,11 @@ const VIEWS = {
   logs: viewLogs,
   plugins: viewPlugins,
   mods: viewMods,
+  editor: viewEditor,
   wiki: viewWiki,
   manage: viewManage,
-  settings: viewSettings
+  settings: viewSettings,
+  about: viewAbout
 };
 
 function showLogin() {
@@ -4936,6 +5085,11 @@ async function startApp() {
 async function bootstrap() {
   initTheme();
   initRail();
+
+  if (APP_BASE) {
+    const back = document.getElementById('back-to-panel');
+    if (back) back.hidden = false;
+  }
 
   $('#menu-btn')?.addEventListener('click', openSidebar);
   $('#scrim')?.addEventListener('click', closeSidebar);

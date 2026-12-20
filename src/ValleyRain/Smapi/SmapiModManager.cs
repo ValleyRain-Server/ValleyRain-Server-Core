@@ -348,6 +348,20 @@ namespace ValleyRain.Smapi
             if (string.IsNullOrWhiteSpace(root))
                 throw new InvalidOperationException("SMAPI mod 目录未就绪（兼容层未加载成功）。");
 
+            if (!SmapiModMarket.TryBeginMutation(out string mutationError))
+                throw new InvalidOperationException(mutationError);
+            try
+            {
+                return SetEnabledCore(root, idOrName, enable);
+            }
+            finally
+            {
+                SmapiModMarket.EndMutation();
+            }
+        }
+
+        private static string SetEnabledCore(string root, string idOrName, bool enable)
+        {
             string trashName = SmapiModMarket.TrashFolderName;
 
             if (!enable)

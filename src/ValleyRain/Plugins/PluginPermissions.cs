@@ -132,7 +132,16 @@ namespace ValleyRain
 
             // Tokenize handles quotes exactly like the real command dispatcher, so
             // `"plugins" stats` resolves to `plugins` instead of bypassing the permission check.
-            string head = tokens[0];
+            // Normalize the same way as Program.ExecuteCommand (which strips leading '/'),
+            // otherwise `"/stop"` is not found here and later runs as the privileged `stop`.
+            string head = tokens[0]
+                .Replace("\uFEFF", "", StringComparison.Ordinal)
+                .Replace("\u200B", "", StringComparison.Ordinal)
+                .Trim()
+                .TrimStart('/')
+                .Trim();
+            if (head.Length == 0)
+                return null;
 
             ServerCommand? command = Program.CommandRegistry.Find(head);
             bool privileged = command != null &&

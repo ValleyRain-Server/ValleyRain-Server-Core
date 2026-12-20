@@ -20,7 +20,7 @@ namespace ValleyRain
             {
                 string directory = Log.LogDirectory;
                 if (string.IsNullOrWhiteSpace(directory))
-                    directory = Path.Combine(AppContext.BaseDirectory, "logs");
+                    directory = InstanceContext.Resolve("logs");
 
                 Directory.CreateDirectory(directory);
                 string path = Path.Combine(directory, $"audit-{DateTime.Now:yyyyMMdd}.log");

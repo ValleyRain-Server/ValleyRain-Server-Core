@@ -29,6 +29,8 @@ namespace ValleyRain
             public string? AssetName { get; init; }
             public string? AssetUrl { get; init; }
             public long AssetSize { get; init; }
+            public IReadOnlyList<(string Name, string Url, long Size, string Digest, string ChecksumUrl)> Assets { get; init; } =
+                Array.Empty<(string, string, long, string, string)>();
         }
 
         private sealed class ReleaseAsset
@@ -36,6 +38,10 @@ namespace ValleyRain
             public string Name { get; init; } = "";
             public string Url { get; init; } = "";
             public long Size { get; init; }
+            public string Digest { get; init; } = "";
+
+            /// <summary>Matching <c>.sha256</c> asset URL when the release API provided no digest.</summary>
+            public string ChecksumUrl { get; init; } = "";
         }
 
         private sealed class ReleaseInfo
@@ -43,9 +49,11 @@ namespace ValleyRain
             public string Tag { get; init; } = "";
             public string? Url { get; init; }
             public ReleaseAsset? Asset { get; init; }
+            public IReadOnlyList<ReleaseAsset> Assets { get; init; } = Array.Empty<ReleaseAsset>();
         }
 
         private static readonly HttpClient Http = CreateClient();
+        private static readonly HttpClient ChecksumClient = CreateChecksumClient();
         private static int _checking;
         private static UpdateResult? _lastResult;
 
@@ -59,6 +67,13 @@ namespace ValleyRain
             var client = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
             client.DefaultRequestHeaders.UserAgent.ParseAdd("ValleyRain-UpdateChecker/1.0");
             client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+            return client;
+        }
+
+        private static HttpClient CreateChecksumClient()
+        {
+            var client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("ValleyRain-UpdateChecker/1.0");
             return client;
         }
 
@@ -153,7 +168,10 @@ namespace ValleyRain
                         Url = release.Url,
                         AssetName = release.Asset?.Name,
                         AssetUrl = release.Asset?.Url,
-                        AssetSize = release.Asset?.Size ?? 0
+                        AssetSize = release.Asset?.Size ?? 0,
+                        Assets = release.Assets
+                            .Select(asset => (asset.Name, asset.Url, asset.Size, asset.Digest, asset.ChecksumUrl))
+                            .ToList()
                     };
                 }
                 catch (Exception ex)
@@ -184,20 +202,24 @@ namespace ValleyRain
             if (string.IsNullOrWhiteSpace(tag))
                 return null;
 
+            List<ReleaseAsset> assets = CollectAssets(root);
             return new ReleaseInfo
             {
                 Tag = tag!.Trim(),
                 Url = url,
-                Asset = PickAsset(root)
+                Asset = PickAsset(assets),
+                Assets = assets
             };
         }
 
-        private static ReleaseAsset? PickAsset(JsonElement root)
+        private static List<ReleaseAsset> CollectAssets(JsonElement root)
         {
-            if (!root.TryGetProperty("assets", out JsonElement assets) || assets.ValueKind != JsonValueKind.Array)
-                return null;
-
             var candidates = new List<ReleaseAsset>();
+            if (!root.TryGetProperty("assets", out JsonElement assets) || assets.ValueKind != JsonValueKind.Array)
+                return candidates;
+
+            var checksumUrls = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var all = new List<(string Name, string Url, long Size, string Digest)>();
             foreach (JsonElement item in assets.EnumerateArray())
             {
                 string name = item.TryGetProperty("name", out JsonElement nameElement)
@@ -211,9 +233,25 @@ namespace ValleyRain
                             sizeElement.TryGetInt64(out long parsed)
                     ? parsed
                     : 0;
+                string digest = item.TryGetProperty("digest", out JsonElement digestElement)
+                    ? digestElement.GetString() ?? ""
+                    : "";
 
                 if (name.Length == 0 || url.Length == 0)
                     continue;
+
+                all.Add((name, url, size, digest));
+                if (name.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
+                {
+                    string baseName = name[..^".sha256".Length].Trim();
+                    if (baseName.Length > 0)
+                        checksumUrls[baseName] = url;
+                }
+            }
+
+            foreach (var item in all)
+            {
+                string name = item.Name;
                 if (name.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase) ||
                     name.EndsWith(".txt", StringComparison.OrdinalIgnoreCase) ||
                     name.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
@@ -225,9 +263,23 @@ namespace ValleyRain
                 if (!archive)
                     continue;
 
-                candidates.Add(new ReleaseAsset { Name = name, Url = url, Size = size });
+                string checksumUrl = "";
+                if (item.Digest.Length == 0)
+                    checksumUrls.TryGetValue(name, out checksumUrl!);
+                candidates.Add(new ReleaseAsset
+                {
+                    Name = name,
+                    Url = item.Url,
+                    Size = item.Size,
+                    Digest = item.Digest,
+                    ChecksumUrl = checksumUrl ?? ""
+                });
             }
+            return candidates;
+        }
 
+        private static ReleaseAsset? PickAsset(IReadOnlyList<ReleaseAsset> candidates)
+        {
             // Windows-only product: prefer the asset that matches the current CPU architecture
             // (win-x64 / win-arm64) before falling back to any Windows package.
             string arch = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "arm64" : "x64";
@@ -256,10 +308,41 @@ namespace ValleyRain
 
             string url = result.AssetUrl;
             string name = result.AssetName;
-            if (!string.IsNullOrWhiteSpace(preferredName) &&
-                result.AssetName.Contains(preferredName, StringComparison.OrdinalIgnoreCase))
+            string digest = "";
+            string checksumUrl = "";
+            if (!string.IsNullOrWhiteSpace(preferredName))
             {
-                name = result.AssetName;
+                var match = result.Assets.FirstOrDefault(asset =>
+                    asset.Name.Equals(preferredName, StringComparison.OrdinalIgnoreCase) ||
+                    asset.Name.Contains(preferredName, StringComparison.OrdinalIgnoreCase));
+                if (match.Name != null)
+                {
+                    url = match.Url;
+                    name = match.Name;
+                    digest = match.Digest;
+                    checksumUrl = match.ChecksumUrl;
+                }
+                else if (result.Assets.Count > 0)
+                {
+                    message = $"发布中没有找到指定更新资产 '{preferredName}'。";
+                    return false;
+                }
+            }
+            else if (result.Assets.Count > 0 && !string.IsNullOrWhiteSpace(result.AssetName))
+            {
+                var match = result.Assets.FirstOrDefault(asset =>
+                    asset.Name.Equals(result.AssetName, StringComparison.OrdinalIgnoreCase));
+                if (match.Name != null)
+                {
+                    digest = match.Digest;
+                    checksumUrl = match.ChecksumUrl;
+                }
+            }
+
+            if (!IsTrustedAssetUrl(url, out Uri? uri))
+            {
+                message = $"更新资产下载地址不可信：{url}";
+                return false;
             }
 
             name = Path.GetFileName(name);
@@ -268,35 +351,50 @@ namespace ValleyRain
 
             string directory = Path.Combine(AppContext.BaseDirectory, "updates");
             string target = Path.Combine(directory, name);
-            string temp = target + ".part";
+            string temp = target + ".part-" + Guid.NewGuid().ToString("N")[..8];
 
             try
             {
                 Directory.CreateDirectory(directory);
-                using var client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
-                client.DefaultRequestHeaders.UserAgent.ParseAdd("ValleyRain-UpdateChecker/1.0");
+                long total = HttpDownloader.DownloadToFile(
+                    new[] { url },
+                    temp,
+                    new DownloadOptions { MaxBytes = 512L * 1024 * 1024, Parallelism = 4 },
+                    out _);
 
-                using HttpResponseMessage response = client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead)
-                    .GetAwaiter().GetResult();
-                if (!response.IsSuccessStatusCode)
+                // Release APIs do not always expose a digest; fall back to a matching .sha256
+                // asset so the downloaded package is still verified before it is kept.
+                if (string.IsNullOrWhiteSpace(digest) && !string.IsNullOrWhiteSpace(checksumUrl))
                 {
-                    message = $"下载失败：HTTP {(int)response.StatusCode}";
-                    return false;
+                    if (!TryFetchChecksum(checksumUrl, out string checksumDigest, out string checksumError))
+                    {
+                        try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                        message = checksumError;
+                        Log.Warn("Update", message);
+                        return false;
+                    }
+                    digest = checksumDigest;
                 }
 
-                const long maxBytes = 512L * 1024 * 1024;
-                long total = 0;
-                using (Stream input = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
-                using (FileStream output = File.Create(temp))
+                if (!string.IsNullOrWhiteSpace(digest))
                 {
-                    var buffer = new byte[128 * 1024];
-                    int read;
-                    while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                    const string prefix = "sha256:";
+                    if (!digest.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                     {
-                        total += read;
-                        if (total > maxBytes)
-                            throw new InvalidOperationException("更新包超过 512MB");
-                        output.Write(buffer, 0, read);
+                        try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                        message = $"不支持的更新资产摘要格式：{digest}";
+                        return false;
+                    }
+                    string expected = digest[prefix.Length..].Trim();
+                    string actual;
+                    using (FileStream stream = File.OpenRead(temp))
+                        actual = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream));
+                    if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+                    {
+                        try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                        message = $"更新包 SHA-256 校验失败：期望 {expected}，实际 {actual}。";
+                        Log.Warn("Update", message);
+                        return false;
                     }
                 }
 
@@ -311,6 +409,92 @@ namespace ValleyRain
                 message = $"下载更新包失败：{ex.Message}";
                 return false;
             }
+        }
+
+        private static bool IsTrustedAssetUrl(string url, out Uri? uri)
+        {
+            uri = null;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? parsed) ||
+                !parsed.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string host = parsed.Host;
+            bool trusted = host.Equals("github.com", StringComparison.OrdinalIgnoreCase) ||
+                           host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
+                           host.Equals("gitee.com", StringComparison.OrdinalIgnoreCase) ||
+                           host.EndsWith(".gitee.com", StringComparison.OrdinalIgnoreCase);
+            if (!trusted)
+                return false;
+            uri = parsed;
+            return true;
+        }
+
+        private static bool TryFetchChecksum(string checksumUrl, out string digest, out string error)
+        {
+            digest = "";
+            error = "";
+            if (!IsTrustedAssetUrl(checksumUrl, out Uri? uri))
+            {
+                error = $"更新包校验文件地址不可信：{checksumUrl}";
+                return false;
+            }
+
+            try
+            {
+                using HttpResponseMessage response = ChecksumClient
+                    .GetAsync(uri!, HttpCompletionOption.ResponseHeadersRead)
+                    .GetAwaiter().GetResult();
+                if (!response.IsSuccessStatusCode)
+                {
+                    error = $"获取更新包校验文件失败：HTTP {(int)response.StatusCode}。";
+                    return false;
+                }
+                if (response.Content.Headers.ContentLength is > 4096)
+                {
+                    error = "更新包校验文件过大，已拒绝。";
+                    return false;
+                }
+
+                using Stream stream = response.Content.ReadAsStream();
+                using var reader = new StreamReader(stream);
+                char[] buffer = new char[4097];
+                int read = reader.ReadBlock(buffer, 0, buffer.Length);
+                if (read > 4096)
+                {
+                    error = "更新包校验文件过大，已拒绝。";
+                    return false;
+                }
+                string text = new string(buffer, 0, read);
+                if (!TryParseSha256(text, out string hash))
+                {
+                    error = "更新包校验文件格式无效（未找到 SHA-256 摘要）。";
+                    return false;
+                }
+                digest = "sha256:" + hash;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = $"获取更新包校验文件失败：{ex.Message}";
+                return false;
+            }
+        }
+
+        private static bool TryParseSha256(string text, out string hash)
+        {
+            hash = "";
+            foreach (string token in text.Split(new[] { ' ', '\t', '\r', '\n', '=', '*' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string candidate = token.Trim();
+                if (candidate.Length == 64 && candidate.All(Uri.IsHexDigit))
+                {
+                    hash = candidate.ToLowerInvariant();
+                    return true;
+                }
+            }
+            return false;
         }
 
         /// <summary>SemVer-ish comparison; returns true when <paramref name="latest"/> is newer than <paramref name="current"/>.</summary>

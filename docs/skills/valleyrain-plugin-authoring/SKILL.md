@@ -5,7 +5,7 @@ description: 面向 ValleyRain 服务器服主的完整插件开发教程。假�
 
 # ValleyRain v6 插件开发完整教程（服主版）
 
-> 适用版本：ValleyRain `0.9.10-alpha`，插件 API `v6`。需要限制运行环境的插件，可在 `plugin.json` 的 `MinimumServerVersion` 写 `0.9.10`。
+> 适用版本：ValleyRain `0.9.13-alpha`，插件 API `v6`。需要限制运行环境的插件，可在 `plugin.json` 的 `MinimumServerVersion` 写 `0.9.13`。
 
 这份文档写给 **ValleyRain 服务器服主**，也写给被服主请来写插件的 AI。
 

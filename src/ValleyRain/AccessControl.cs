@@ -25,7 +25,7 @@ namespace ValleyRain
         private static bool _loaded;
 
         public static string MutedPath =>
-            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "muted.json");
+            InstanceContext.Resolve("muted.json");
 
         public static IReadOnlyList<string> MutedEntries
         {
@@ -72,15 +72,23 @@ namespace ValleyRain
             if (timeoutMinutes <= 0)
                 return;
 
+            // OnJoin/NotifyActivity record Environment.TickCount64, so compare against the same
+            // monotonic clock; the caller's Stopwatch-based elapsed time uses a different epoch.
+            long now = Environment.TickCount64;
             long timeoutMs = timeoutMinutes * 60_000L;
-            long[] stale = LastActivityMs
-                .Where(pair => nowMs - pair.Value >= timeoutMs)
-                .Select(pair => pair.Key)
-                .ToArray();
+            long[] stale;
+            lock (Sync)
+            {
+                stale = LastActivityMs
+                    .Where(pair => now - pair.Value >= timeoutMs)
+                    .Select(pair => pair.Key)
+                    .ToArray();
+                foreach (long farmerId in stale)
+                    LastActivityMs.Remove(farmerId);
+            }
 
             foreach (long farmerId in stale)
             {
-                LastActivityMs.Remove(farmerId);
                 Log.Info("Access", $"Kicking AFK farmhand {farmerId} after {timeoutMinutes} minute(s).");
                 try
                 {

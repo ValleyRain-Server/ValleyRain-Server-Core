@@ -7,8 +7,8 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!-- ValleyRain server build: commands, permissions, host bot, plugins and TUI. -->
-    <Version>0.9.10</Version>
-    <InformationalVersion>0.9.10-alpha</InformationalVersion>
+    <Version>0.9.13</Version>
+    <InformationalVersion>0.9.13-alpha</InformationalVersion>
   </PropertyGroup>
 
   <!--
@@ -34,11 +34,15 @@
   </ItemGroup>
   <ItemGroup>
 
-  <Content Include="Content\**\*.*" >
+  <Content Include="Content\**\*.*">
     
     <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     
     <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+  </Content>
+  <!-- The headless server uses the dummy audio engine; the XACT wave bank (~475 MB) is never loaded. -->
+  <Content Update="Content\XACT\**\*.*">
+    <CopyToPublishDirectory>Never</CopyToPublishDirectory>
   </Content>
 </ItemGroup>
   <!-- Web dashboard (original SPA built on UI Moments design tokens). -->
@@ -69,6 +73,7 @@
       <Link>frp\frpc.exe</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
     </Content>
   </ItemGroup>
   <ItemGroup Condition="'$(RuntimeIdentifier)' == 'win-arm64'">
@@ -76,6 +81,7 @@
       <Link>frp\frpc.exe</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
     </Content>
   </ItemGroup>
   <!-- The headless automation client (src/ValleyClient) reuses the GUI-less Game1 bootstrap,
@@ -145,8 +151,7 @@
     from VALLEY_GAME_PATH and from a local Stardew Valley installation.
   -->
   <ItemGroup>
-    <None Include="deps\*.dll"
-          Exclude="deps\Lidgren.Network.dll;deps\MonoGame.Framework.dll;deps\xTile.dll;deps\StardewValley.GameData.dll;deps\Stardew Valley.dll;deps\liblwjgl_lz4.dll;deps\liblwjgl_lz4.arm64.dll">
+    <None Include="deps\*.dll" Exclude="deps\Lidgren.Network.dll;deps\MonoGame.Framework.dll;deps\xTile.dll;deps\StardewValley.GameData.dll;deps\Stardew Valley.dll;deps\liblwjgl_lz4.dll;deps\liblwjgl_lz4.arm64.dll">
       <Link>%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
@@ -168,6 +173,43 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </None>
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4402.50" />
+    <PackageReference Include="SharpCompress" Version="0.38.0" />
+  </ItemGroup>
+  <!-- Publish as one self-contained exe so the extracted root only has the exe, folders, config and EULA. -->
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' != ''">
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <PublishReferencesDocumentationFiles>false</PublishReferencesDocumentationFiles>
+  </PropertyGroup>
+
+  <!-- Bundled basic text editor (trimmed Textm); stays beside the exe instead of inside the single-file bundle. -->
+  <ItemGroup>
+    <Content Include="tools\textm.exe">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+    </Content>
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="EULA.txt">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <EmbeddedResource Include="EULA.txt" LogicalName="ValleyRain.EULA.txt" />
+    <Content Include="templates\config.json" Link="config.json">
+      <CopyToOutputDirectory>Never</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <Content Include="templates\panel.json" Link="panel.json">
+      <CopyToOutputDirectory>Never</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
   </ItemGroup>
   <!--
     Stardew Valley.dll is IL-only but its PE header is stamped x64, and the .NET host refuses
@@ -221,8 +263,27 @@
     </Task>
   </UsingTask>
 
-  <Target Name="PatchArm64GameAssembly" AfterTargets="Publish" Condition="'$(RuntimeIdentifier)' == 'win-arm64'">
-    <PatchPeMachine Files="$(PublishDir)Stardew Valley.dll" FromMachine="34404" ToMachine="43620" />
+  <!-- Patch a private copy before the reference is resolved so both folder and single-file
+       publishes get the ARM64 PE header while deps/ stays untouched. -->
+  <Target Name="PrepareArm64GameAssembly" BeforeTargets="ResolveAssemblyReferences" Condition="'$(RuntimeIdentifier)' == 'win-arm64'">
+    <PropertyGroup>
+      <PatchedGameAssembly>$(IntermediateOutputPath)patched\Stardew Valley.dll</PatchedGameAssembly>
+    </PropertyGroup>
+    <MakeDir Directories="$(IntermediateOutputPath)patched" />
+    <Copy SourceFiles="deps\Stardew Valley.dll" DestinationFiles="$(PatchedGameAssembly)" SkipUnchangedFiles="false" />
+    <PatchPeMachine Files="$(PatchedGameAssembly)" FromMachine="34404" ToMachine="43620" />
+    <ItemGroup>
+      <Reference Update="Stardew Valley" HintPath="$(PatchedGameAssembly)" />
+    </ItemGroup>
+  </Target>
+
+  <!-- The Nexus browser host uses CoreWebView2 directly (Win32 window), not the WPF/WinForms
+       wrappers. Their projected WindowsBase 5.0 reference conflicts with the net8.0 framework. -->
+  <Target Name="DropUnusedWebView2DesktopReferences" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Reference.Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+      <Reference Remove="@(Reference)" Condition="'%(Reference.Filename)' == 'Microsoft.Web.WebView2.WinForms'" />
+    </ItemGroup>
   </Target>
 
 </Project>

@@ -1,6 +1,7 @@
 #pragma warning disable SYSLIB0050
 
 using System;
+using System.Diagnostics;
 using System.Threading;
 using ValleyRain.Cli.Tui;
 using ValleyRain.Smapi;
@@ -17,10 +18,69 @@ namespace ValleyRain
             if (Relauncher.IsHelper(args))
                 return Relauncher.RunHelper(args);
 
+            // EULA gate: the program still opens, but the server/panel only starts after the
+            // operator accepts the complete EULA.txt. Interactive sessions get a prompt page.
+            if (!IsInfoOnlyArgs(args))
+            {
+                if (!Eula.EnsureAccepted(out string eulaMessage))
+                {
+                    if (!Eula.CanPromptInteractively(args))
+                    {
+                        Console.Error.WriteLine(eulaMessage);
+                        return 1;
+                    }
+
+                    if (!Eula.WaitForAcceptance())
+                        return 0;
+                }
+            }
+
             // Supervisor mode: launch the server as a child process and restart it on crashes.
             if (Watchdog.IsRequested(args))
                 return Watchdog.Run(args);
 
+            // Standalone control panel: manage instances without loading the game runtime.
+            if (PanelHost.IsRequested(args))
+                return PanelHost.Run(args);
+
+            try
+            {
+                InstanceStore.SelectForServer(args);
+            }
+            catch (StartupException ex)
+            {
+                Console.Error.WriteLine(ex.Message);
+                return 1;
+            }
+
+            InstanceStore.WriteRunPid();
+            try
+            {
+                return RunServer(args);
+            }
+            finally
+            {
+                InstanceStore.RemoveRunPid();
+            }
+        }
+
+        private static bool IsInfoOnlyArgs(string[] args)
+        {
+            foreach (string arg in args)
+            {
+                if (arg.Equals("--help", StringComparison.OrdinalIgnoreCase) ||
+                    arg.Equals("-h", StringComparison.OrdinalIgnoreCase) ||
+                    arg.Equals("--version", StringComparison.OrdinalIgnoreCase) ||
+                    arg.Equals("-v", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static int RunServer(string[] args)
+        {
             // 0. Console capabilities, log level overrides, and the splash screen.
             Terminal.Initialize(args);
             Log.ConfigureFromArgs(args);
@@ -34,6 +94,7 @@ namespace ValleyRain
             {
                 Log.Fatal("Runtime", "Unhandled exception on a background thread; the server is terminating", e.ExceptionObject as Exception);
                 Log.WriteCrashDump("UnhandledException", e.ExceptionObject as Exception);
+                TuiApp.EmergencyRestoreTerminal();
             };
 
             try
@@ -91,6 +152,9 @@ namespace ValleyRain
 
             // 1. Load layered configuration and select target world folder.
             ServerConfig config = ConfigLoader.Load(args);
+            Log.Info("Instance", $"实例：{InstanceContext.Name}（{InstanceContext.Id}） · 目录 {InstanceContext.Root}");
+            foreach (string message in InstanceStore.DrainStartupMessages())
+                Log.Info("Instance", message);
             bool nonInteractive = Environment.GetEnvironmentVariable("VALLEY_NON_INTERACTIVE") == "1" ||
                                   Environment.GetEnvironmentVariable("VALLEY_WATCHDOG") == "1";
             foreach (string argument in args)
@@ -168,7 +232,11 @@ namespace ValleyRain
                 e.Cancel = true;
                 RequestGracefulShutdown("Ctrl+C");
             };
-            AppDomain.CurrentDomain.ProcessExit += (_, _) => RequestGracefulShutdown("process exit");
+            AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+            {
+                RequestGracefulShutdown("process exit");
+                TuiApp.EmergencyRestoreTerminal();
+            };
 
             if (TuiApp.IsActive)
             {
@@ -203,6 +271,40 @@ namespace ValleyRain
         public StartupException(string message)
             : base(message)
         {
+        }
+    }
+
+    /// <summary>Opens WebUI URLs in the system default browser and normalizes bind addresses.</summary>
+    internal static class WebUiLauncher
+    {
+        internal static string NormalizeHost(string? bindAddress)
+        {
+            string bind = (bindAddress ?? "").Trim();
+            if (bind.Length == 0 ||
+                bind is "0.0.0.0" or "::" or "[::]" or "*" or "+" or "localhost")
+            {
+                return "127.0.0.1";
+            }
+            return bind;
+        }
+
+        internal static bool Open(string url, out string error)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = url,
+                    UseShellExecute = true
+                });
+                error = "";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
         }
     }
 }

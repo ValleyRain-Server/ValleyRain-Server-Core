@@ -40,6 +40,7 @@ namespace ValleyRain
         private static DateTime? _startedLocal;
         private static bool _intentionalStop;
         private static int _restartPending;
+        private static int _lifecycleGeneration;
         private static bool _sakuraMode;
         private static string _sakuraAddress = "";
         private static string _domainAddress = "";
@@ -105,21 +106,19 @@ namespace ValleyRain
         {
             string configured = ServerConfig.Current.Frp.ExecutablePath;
             if (!string.IsNullOrWhiteSpace(configured))
-                return ResolvePath(configured);
+                return InstanceContext.ResolveShared(configured);
 
-            string bundled = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "frp", "frpc.exe");
+            string bundled = InstanceContext.ResolveShared(Path.Combine("frp", "frpc.exe"));
             return File.Exists(bundled) ? bundled : "";
         }
 
-        public static string ResolveConfigPath() => ResolvePath(ServerConfig.Current.Frp.ConfigPath);
+        public static string ResolveConfigPath() => ResolveInstancePath(ServerConfig.Current.Frp.ConfigPath);
 
-        private static string ResolvePath(string value)
+        private static string ResolveInstancePath(string value)
         {
             if (string.IsNullOrWhiteSpace(value))
                 return "";
-            return Path.IsPathRooted(value)
-                ? Path.GetFullPath(value)
-                : Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, value));
+            return InstanceContext.Resolve(value);
         }
 
         public static void RefreshState()
@@ -198,7 +197,7 @@ namespace ValleyRain
                         RedirectStandardError = true,
                         StandardOutputEncoding = Encoding.UTF8,
                         StandardErrorEncoding = Encoding.UTF8,
-                        WorkingDirectory = Path.GetDirectoryName(exe) ?? AppDomain.CurrentDomain.BaseDirectory
+                        WorkingDirectory = Path.GetDirectoryName(exe) ?? InstanceContext.SharedRoot
                     };
 
                     if (sakura)
@@ -222,22 +221,43 @@ namespace ValleyRain
 
                     if (!process.Start())
                     {
+                        process.Dispose();
                         message = "frpc 未能启动。";
                         return false;
                     }
 
-                    process.BeginOutputReadLine();
-                    process.BeginErrorReadLine();
+                    try
+                    {
+                        _intentionalStop = false;
+                        Interlocked.Increment(ref _lifecycleGeneration);
+                        lock (Sync)
+                        {
+                            _process = process;
+                            _sakuraMode = sakura;
+                            _sakuraAddress = "";
+                            _domainAddress = "";
+                            _recentOutput.Clear();
+                            _startedLocal = DateTime.Now;
+                            _state = FrpState.Running;
+                            _lastError = "";
+                        }
+                        process.BeginOutputReadLine();
+                        process.BeginErrorReadLine();
+                    }
+                    catch
+                    {
+                        // Do not leave an orphan frpc behind if output hook setup fails.
+                        try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+                        try { process.Dispose(); } catch { }
+                        lock (Sync)
+                        {
+                            if (ReferenceEquals(_process, process))
+                                _process = null;
+                            _state = FrpState.Stopped;
+                        }
+                        throw;
+                    }
 
-                    _intentionalStop = false;
-                    _process = process;
-                    _sakuraMode = sakura;
-                    _sakuraAddress = "";
-                    _domainAddress = "";
-                    lock (Sync) _recentOutput.Clear();
-                    _startedLocal = DateTime.Now;
-                    _state = FrpState.Running;
-                    _lastError = "";
                     message = sakura
                         ? $"樱花 frpc 已启动（PID {process.Id}，隧道 {config.SakuraTunnelId}），等待分配连接地址…"
                         : $"frpc 已启动（PID {process.Id}），配置 {configPath}。";
@@ -308,6 +328,7 @@ namespace ValleyRain
             {
                 process = _process;
                 _intentionalStop = true;
+                Interlocked.Increment(ref _lifecycleGeneration);
                 if (process != null && !process.HasExited)
                     _state = FrpState.Stopping;
             }
@@ -323,28 +344,45 @@ namespace ValleyRain
                 return true;
             }
 
+            bool exited = false;
             try
             {
                 if (!process.HasExited)
                 {
                     process.Kill(entireProcessTree: true);
-                    process.WaitForExit(5000);
+                    exited = process.WaitForExit(5000);
                 }
+                else
+                {
+                    exited = true;
+                }
+
+                if (!exited)
+                {
+                    message = "停止 frpc 超时，进程仍在运行。";
+                    return false;
+                }
+
                 message = "frpc 已停止。";
                 return true;
             }
             catch (Exception ex)
             {
+                try { exited = process.HasExited; } catch { }
                 message = $"停止 frpc 失败：{ex.Message}";
                 return false;
             }
             finally
             {
-                lock (Sync)
+                if (exited)
                 {
-                    if (ReferenceEquals(_process, process))
-                        _process = null;
-                    _state = FrpState.Stopped;
+                    lock (Sync)
+                    {
+                        if (ReferenceEquals(_process, process))
+                            _process = null;
+                        _state = FrpState.Stopped;
+                    }
+                    try { process.Dispose(); } catch { }
                 }
             }
         }
@@ -362,6 +400,7 @@ namespace ValleyRain
             try { exitCode = process.ExitCode; } catch { }
 
             bool intentional;
+            int generation;
             lock (Sync)
             {
                 if (!ReferenceEquals(_process, process))
@@ -370,7 +409,9 @@ namespace ValleyRain
                 _state = FrpState.Stopped;
                 intentional = _intentionalStop;
                 _intentionalStop = false;
+                generation = _lifecycleGeneration;
             }
+            try { process.Dispose(); } catch { }
 
             Log.Warn("Frp", $"frpc 已退出（退出码 {exitCode}）。");
 
@@ -387,6 +428,11 @@ namespace ValleyRain
                 if (delay > 0)
                     Thread.Sleep(delay * 1000);
                 Interlocked.Exchange(ref _restartPending, 0);
+                lock (Sync)
+                {
+                    if (_intentionalStop || _lifecycleGeneration != generation)
+                        return;
+                }
                 if (!ServerConfig.Current.Frp.Enabled)
                     return;
                 if (!Start(out string message))

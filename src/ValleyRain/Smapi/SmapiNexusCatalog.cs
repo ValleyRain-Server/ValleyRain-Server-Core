@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Net.Http;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Tasks;
@@ -35,14 +34,6 @@ namespace ValleyRain.Smapi
         private static string _source = "";
         private static string _sourceUrl = "";
         private static bool _pendingFirstSync;
-        private static readonly HttpClient Client = CreateClient();
-
-        private static HttpClient CreateClient()
-        {
-            var client = new HttpClient { Timeout = TimeSpan.FromSeconds(45) };
-            client.DefaultRequestHeaders.UserAgent.ParseAdd("ValleyRain/" + Cli.Banner.Version);
-            return client;
-        }
 
         internal static string Source
         {
@@ -87,7 +78,7 @@ namespace ValleyRain.Smapi
         internal static int AutoSyncHours => SyncHours;
 
         private static string CachePath =>
-            Path.Combine(AppContext.BaseDirectory, CacheFolder, CacheFile);
+            InstanceContext.Resolve(Path.Combine(CacheFolder, CacheFile));
 
         /// <summary>Starts a sync when the cache is missing or older than the refresh interval.</summary>
         internal static void Tick(long nowMs)
@@ -155,11 +146,9 @@ namespace ValleyRain.Smapi
                 var attemptErrors = new List<string>();
                 bool sawValidEmpty = false;
 
-                foreach ((string name, string url) in RemoteCandidates(requested))
+                IReadOnlyList<(string Name, string Url)> ordered = HttpDownloader.RankMirrors(RemoteCandidates(requested));
+                foreach ((string name, string url) in ordered)
                 {
-                    if (url.Length == 0)
-                        continue;
-
                     collected = TryDownload(url, out string urlError, out syncedAt, out bool valid);
                     if (valid && collected != null && collected.Count > 0)
                     {
@@ -254,16 +243,11 @@ namespace ValleyRain.Smapi
             error = "";
             syncedAt = null;
             valid = false;
+            if (!HttpDownloader.TryGetString(url, TimeSpan.FromSeconds(45), 128L * 1024 * 1024, out string body, out error))
+                return null;
+
             try
             {
-                using HttpResponseMessage response = Client.GetAsync(url).GetAwaiter().GetResult();
-                string body = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-                if (!response.IsSuccessStatusCode)
-                {
-                    error = $"HTTP {(int)response.StatusCode}（{url}）";
-                    return null;
-                }
-
                 List<ModMarketEntry> entries = SmapiForgeCatalog.ParseCatalogJson(body, "Nexus", out syncedAt);
                 valid = true;
                 return entries;

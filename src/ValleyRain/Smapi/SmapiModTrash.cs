@@ -31,8 +31,52 @@ namespace ValleyRain.Smapi
         private const string MarkerFile = ".trashinfo.json";
         private const string Category = "SMAPI";
 
-        internal static string TrashRoot(string modsRoot, string trashName) =>
-            Path.Combine(modsRoot, string.IsNullOrWhiteSpace(trashName) ? ".trash" : trashName);
+        internal static string TrashRoot(string modsRoot, string trashName)
+        {
+            string root = Path.GetFullPath(modsRoot);
+            string name = string.IsNullOrWhiteSpace(trashName) ? ".trash" : trashName.Trim();
+            if (!IsSafeFolderName(name))
+            {
+                Log.Warn(Category, $"回收站目录名 '{trashName}' 无效，改用默认 .trash。");
+                name = ".trash";
+            }
+            return Path.Combine(root, name);
+        }
+
+        private static bool IsSafeFolderName(string? name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                return false;
+            string value = name.Trim();
+            if (value != name || value is "." or "..")
+                return false;
+            if (value.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                return false;
+            if (value.Contains('/') || value.Contains('\\') || value.Contains(':'))
+                return false;
+            return string.Equals(Path.GetFileName(value), value, StringComparison.Ordinal);
+        }
+
+        private static bool TryResolveTrashEntry(string modsRoot, string trashName, string folder, out string path, out string error)
+        {
+            path = "";
+            error = "";
+            if (!IsSafeFolderName(folder))
+            {
+                error = "无效的回收站条目名。";
+                return false;
+            }
+            string trash = Path.GetFullPath(TrashRoot(modsRoot, trashName));
+            string candidate = Path.GetFullPath(Path.Combine(trash, folder));
+            string prefix = trash.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            if (!candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                error = "回收站条目路径越界，已拒绝操作。";
+                return false;
+            }
+            path = candidate;
+            return true;
+        }
 
         /// <summary>Move a folder under <c>mods/</c> into the trash; returns the relative path.</summary>
         internal static string Move(string modsRoot, string trashName, string directoryPath, string reason, string? name, string? modId, string? source)
@@ -109,10 +153,19 @@ namespace ValleyRain.Smapi
                 return false;
             }
 
-            string targetName = string.IsNullOrWhiteSpace(entry.OriginalFolder) ? entry.Folder : entry.OriginalFolder;
-            string target = Path.Combine(modsRoot, targetName);
+            string targetName = IsSafeFolderName(entry.OriginalFolder) ? entry.OriginalFolder : entry.Folder;
+            if (!IsSafeFolderName(targetName))
+                targetName = "restored";
+            string modsFull = Path.GetFullPath(modsRoot);
+            string target = Path.GetFullPath(Path.Combine(modsFull, targetName));
+            string modsPrefix = modsFull.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            if (!target.StartsWith(modsPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                message = "还原目标路径越界，已拒绝操作。";
+                return false;
+            }
             for (int suffix = 2; Directory.Exists(target); suffix++)
-                target = Path.Combine(modsRoot, targetName + "-" + suffix);
+                target = Path.GetFullPath(Path.Combine(modsFull, targetName + "-" + suffix));
 
             try
             {
@@ -132,7 +185,11 @@ namespace ValleyRain.Smapi
         /// <summary>Permanently delete one trash entry.</summary>
         internal static bool Delete(string modsRoot, string trashName, string folder, out string message)
         {
-            string path = Path.Combine(TrashRoot(modsRoot, trashName), folder);
+            if (!TryResolveTrashEntry(modsRoot, trashName, folder, out string path, out string pathError))
+            {
+                message = pathError;
+                return false;
+            }
             if (!Directory.Exists(path))
             {
                 message = $"回收站里没有 '{folder}'。";

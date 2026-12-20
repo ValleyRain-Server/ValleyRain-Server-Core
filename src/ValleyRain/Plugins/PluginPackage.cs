@@ -7,6 +7,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.Loader;
+using System.Text;
 using System.Text.Json;
 
 namespace ValleyRain
@@ -82,6 +83,38 @@ namespace ValleyRain
             "Lidgren.Network"
         };
 
+        private const int MaxManifestBytes = 1024 * 1024;
+        private const long MaxDllBytes = 64L * 1024 * 1024;
+        private const long MaxTotalDllBytes = 512L * 1024 * 1024;
+
+        private static string ReadCappedText(Stream stream, int maxBytes)
+        {
+            using var buffer = new MemoryStream();
+            byte[] chunk = new byte[16 * 1024];
+            int read;
+            while ((read = stream.Read(chunk, 0, chunk.Length)) > 0)
+            {
+                if (buffer.Length + read > maxBytes)
+                    throw new InvalidDataException($"文件解压后超过 {maxBytes} 字节限制。");
+                buffer.Write(chunk, 0, read);
+            }
+            return Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
+        }
+
+        private static byte[] ReadCappedBytes(Stream stream, long maxBytes)
+        {
+            using var buffer = new MemoryStream();
+            byte[] chunk = new byte[64 * 1024];
+            int read;
+            while ((read = stream.Read(chunk, 0, chunk.Length)) > 0)
+            {
+                if (buffer.Length + read > maxBytes)
+                    throw new InvalidDataException($"DLL 解压后超过 {maxBytes} 字节限制。");
+                buffer.Write(chunk, 0, read);
+            }
+            return buffer.ToArray();
+        }
+
         public static PluginManifest ReadManifest(string packagePath, string fallbackName)
         {
             try
@@ -91,8 +124,8 @@ namespace ValleyRain
                 if (entry == null)
                     return new PluginManifest { Name = fallbackName };
 
-                using var reader = new StreamReader(entry.Open());
-                string json = reader.ReadToEnd();
+                using Stream entryStream = entry.Open();
+                string json = ReadCappedText(entryStream, MaxManifestBytes);
                 var options = new JsonSerializerOptions
                 {
                     PropertyNameCaseInsensitive = true,
@@ -136,15 +169,18 @@ namespace ValleyRain
             try
             {
                 using ZipArchive zip = ZipFile.OpenRead(packagePath);
+                long totalBytes = 0;
                 foreach (ZipArchiveEntry entry in zip.Entries)
                 {
                     if (entry.Name.Length == 0 || !entry.Name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
                         continue;
 
                     using Stream stream = entry.Open();
-                    using var buffer = new MemoryStream();
-                    stream.CopyTo(buffer);
-                    assemblies[Path.GetFileNameWithoutExtension(entry.Name)] = buffer.ToArray();
+                    byte[] bytes = ReadCappedBytes(stream, MaxDllBytes);
+                    totalBytes += bytes.Length;
+                    if (totalBytes > MaxTotalDllBytes)
+                        throw new InvalidDataException($"插件包 DLL 总大小超过 {MaxTotalDllBytes / 1024 / 1024}MB 限制。");
+                    assemblies[Path.GetFileNameWithoutExtension(entry.Name)] = bytes;
                 }
             }
             catch (Exception ex)
@@ -193,8 +229,16 @@ namespace ValleyRain
             var assemblies = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
             try
             {
+                long totalBytes = 0;
                 foreach (string dll in Directory.EnumerateFiles(directory, "*.dll", SearchOption.TopDirectoryOnly))
-                    assemblies[Path.GetFileNameWithoutExtension(dll)] = File.ReadAllBytes(dll);
+                {
+                    using FileStream stream = File.OpenRead(dll);
+                    byte[] bytes = ReadCappedBytes(stream, MaxDllBytes);
+                    totalBytes += bytes.Length;
+                    if (totalBytes > MaxTotalDllBytes)
+                        throw new InvalidDataException($"插件目录 DLL 总大小超过 {MaxTotalDllBytes / 1024 / 1024}MB 限制。");
+                    assemblies[Path.GetFileNameWithoutExtension(dll)] = bytes;
+                }
             }
             catch (Exception ex)
             {

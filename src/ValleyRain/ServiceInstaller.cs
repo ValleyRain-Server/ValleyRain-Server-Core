@@ -1,7 +1,9 @@
 #pragma warning disable SYSLIB0050
 
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 
 namespace ValleyRain
@@ -76,9 +78,10 @@ namespace ValleyRain
         private static string BuildWindowsInstall(string exe)
         {
             string work = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
+            string arguments = BuildServiceArguments(exe);
             return $@"# ValleyRain scheduled task (runs at startup, restarts on failure).
 $ErrorActionPreference = 'Stop'
-$action = New-ScheduledTaskAction -Execute '{EscapeSingleQuotes(exe)}' -Argument '--no-tui --non-interactive' -WorkingDirectory '{EscapeSingleQuotes(work)}'
+$action = New-ScheduledTaskAction -Execute '{EscapeSingleQuotes(exe)}' -Argument '{EscapeSingleQuotes(arguments)}' -WorkingDirectory '{EscapeSingleQuotes(work)}'
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
@@ -87,6 +90,43 @@ Register-ScheduledTask -TaskName '{ServiceName}' -Action $action -Trigger $trigg
 Start-ScheduledTask -TaskName '{ServiceName}'
 Write-Host 'ValleyRain scheduled task installed and started.'
 ";
+        }
+
+        private static string BuildServiceArguments(string exe)
+        {
+            var arguments = new List<string>();
+            string[] original = Environment.GetCommandLineArgs();
+            bool viaDotnet = string.Equals(
+                Path.GetFileNameWithoutExtension(exe), "dotnet", StringComparison.OrdinalIgnoreCase);
+
+            if (viaDotnet && original.Length > 0)
+                arguments.Add(original[0]);
+
+            for (int i = 1; i < original.Length; i++)
+            {
+                string arg = original[i];
+                if (arg.Equals("--watchdog", StringComparison.OrdinalIgnoreCase) ||
+                    arg.Equals("--tui", StringComparison.OrdinalIgnoreCase) ||
+                    arg.Equals("--no-tui", StringComparison.OrdinalIgnoreCase) ||
+                    arg.Equals("--non-interactive", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                arguments.Add(arg);
+            }
+
+            arguments.Add("--no-tui");
+            arguments.Add("--non-interactive");
+            return string.Join(" ", arguments.Select(QuoteArgument));
+        }
+
+        private static string QuoteArgument(string argument)
+        {
+            if (argument.Length == 0)
+                return "\"\"";
+            if (!argument.Any(char.IsWhiteSpace) && !argument.Contains('"'))
+                return argument;
+            return "\"" + argument.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
         }
 
         private static string EscapeSingleQuotes(string value) => value.Replace("'", "''");

@@ -77,6 +77,56 @@ jobs:
             --self-contained true \
             -o publish/win-arm64
 
+      # 5.5 单文件发布需要 lib/ 下的程序集副本供 SMAPI 的 Mono.Cecil 读取
+      - name: Stage SMAPI libraries for single-file build
+        run: |
+          for rid in win-x64 win-arm64; do
+            mkdir -p "publish/$rid/lib"
+            cp src/ValleyRain/deps/*.dll "publish/$rid/lib/"
+            rm -f "publish/$rid/lib"/liblwjgl_lz4*.dll
+            cp src/ValleyRain/deps/smapi/*.dll "publish/$rid/lib/"
+            pack=$(ls -d "$HOME"/.nuget/packages/microsoft.netcore.app.runtime.$rid/*/runtimes/$rid/lib/net8.0 | sort -V | tail -n 1)
+            cp "$pack"/*.dll "publish/$rid/lib/"
+          done
+
+      # 5.6 内置 WebView2 固定版运行时，使 Nexus 内置浏览器不依赖系统预装 Runtime
+      - name: Bundle fixed WebView2 runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cabextract
+          mkdir -p publish/win-x64/webview2 publish/win-arm64/webview2
+          curl -fL --retry 3 -o /tmp/webview2-x64.cab "https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/23187849-6448-4ddb-a795-f73e2e5381e5/Microsoft.WebView2.FixedVersionRuntime.159.0.4402.55.x64.cab"
+          cabextract -q -d publish/win-x64/webview2 /tmp/webview2-x64.cab
+          if [ -d publish/win-x64/webview2/Microsoft.WebView2.FixedVersionRuntime.* ]; then
+            mv publish/win-x64/webview2/Microsoft.WebView2.FixedVersionRuntime.*/* publish/win-x64/webview2/
+            rmdir publish/win-x64/webview2/Microsoft.WebView2.FixedVersionRuntime.*
+          fi
+          curl -fL --retry 3 -o /tmp/webview2-arm64.cab "https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/1d1b9229-f92e-4ed2-831c-2680d275bfe0/Microsoft.WebView2.FixedVersionRuntime.159.0.4402.55.arm64.cab"
+          cabextract -q -d publish/win-arm64/webview2 /tmp/webview2-arm64.cab
+          if [ -d publish/win-arm64/webview2/Microsoft.WebView2.FixedVersionRuntime.* ]; then
+            mv publish/win-arm64/webview2/Microsoft.WebView2.FixedVersionRuntime.*/* publish/win-arm64/webview2/
+            rmdir publish/win-arm64/webview2/Microsoft.WebView2.FixedVersionRuntime.*
+          fi
+
+      # 5.7 精简 WebView2 固定运行时：只保留中英文语言包与网页登录所需核心组件
+      - name: Trim bundled WebView2 runtime
+        run: |
+          for web in publish/win-x64/webview2 publish/win-arm64/webview2; do
+            if [ ! -d "$web" ]; then continue; fi
+            if [ -d "$web/Locales" ]; then
+              find "$web/Locales" -maxdepth 1 -type f ! -name 'en-US.pak' ! -name 'zh-CN.pak' -delete
+            fi
+            rm -rf "$web/Installer" "$web/PdfPreview" "$web/WidevineCdm" "$web/edge_feedback" \
+              "$web/AdSelectionAttestationsPreloaded" "$web/Extensions" "$web/MEIPreload" "$web/Trust Protection Lists"
+            rm -f "$web"/copilotapp.exe "$web"/mscopilot.exe "$web"/mspdf.dll "$web"/onnxruntime.dll \
+              "$web"/dxcompiler.dll "$web"/dual_engine_adapter_*.dll "$web"/oneauth.dll "$web"/telclient.dll \
+              "$web"/oneds.dll "$web"/platform_experiences_helper.exe "$web"/notification_helper.exe \
+              "$web"/learning_tools.dll "$web"/unified_copilot_telemetry.dll "$web"/vk_swiftshader.dll \
+              "$web"/vk_swiftshader_icd.json "$web"/vulkan-1.dll "$web"/mip_core_gn.dll "$web"/wdag.dll \
+              "$web"/eventlog_provider.dll "$web"/onramp.dll "$web"/Copilot.dat "$web"/copilot_overlay_*.pak \
+              "$web"/show_third_party_software_licenses.bat "$web"/*shell_integration.dll
+          done
+
       # 6. 清理实例专属内容（发布包只带程序、Content、webui、frp 与依赖）
       - name: Remove instance-only files
         run: |

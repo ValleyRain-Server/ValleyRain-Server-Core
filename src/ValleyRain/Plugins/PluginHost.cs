@@ -1146,6 +1146,70 @@ namespace ValleyRain
                     skip.Add(entry.Name);
             }
 
+            // Static pre-checks must run before LoadAll so a rejected package never executes
+            // plugin constructors / static initializers (untrusted code).
+            var preAvailable = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (EntryRecord entry in record.Entries)
+            {
+                if (entry.DisabledReason != null || entry.ShadowedReason != null)
+                    continue;
+                if (!string.IsNullOrWhiteSpace(entry.Name))
+                    preAvailable[entry.Name] = entry.Version;
+            }
+            foreach (LoadedPlugin loaded in _loaded)
+            {
+                if (string.Equals(loaded.DirectoryName, record.Stem, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                preAvailable.TryAdd(loaded.Name, loaded.Version);
+            }
+
+            if (config.Plugins.RequireExplicitPermissions)
+            {
+                foreach (EntryRecord entry in record.Entries)
+                {
+                    if (entry.DisabledReason != null || entry.ShadowedReason != null)
+                        continue;
+                    if (!PluginPermissions.IsExplicit(entry.Manifest.Permissions))
+                    {
+                        prepared.Error = $"插件 '{entry.Name}' 未声明 permissions，而 Plugins.RequireExplicitPermissions 已开启。";
+                        return prepared;
+                    }
+                }
+            }
+
+            foreach (EntryRecord entry in record.Entries)
+            {
+                if (entry.DisabledReason != null || entry.ShadowedReason != null)
+                    continue;
+                foreach (string dependency in entry.Manifest.Dependencies)
+                {
+                    PluginDependency parsed = PluginDependency.Parse(dependency);
+                    if (string.IsNullOrWhiteSpace(parsed.Name))
+                        continue;
+                    if (!preAvailable.TryGetValue(parsed.Name, out string? availableVersion))
+                    {
+                        PackageRecord? owner = FindProvider(record, parsed.Name);
+                        string detail = owner switch
+                        {
+                            null => $"缺少依赖 {parsed.Describe()}：请先安装提供该插件的包",
+                            { Disabled: true } => $"依赖 {parsed.Describe()} 由插件包 '{owner.Stem}' 提供，但该包已禁用，请先执行 plugins enable {owner.Stem}",
+                            { Failed: true } => $"依赖 {parsed.Describe()} 由插件包 '{owner.Stem}' 提供，但该包加载失败" +
+                                                 (string.IsNullOrWhiteSpace(owner.Failure) ? "" : $"（{owner.Failure.TrimEnd('。')}）"),
+                            _ => $"依赖 {parsed.Describe()} 由插件包 '{owner.Stem}' 提供，但对应插件未加载（检查 Plugins.Disabled 与 plugin.json 的 plugins 数组）"
+                        };
+                        prepared.Error = $"插件 '{entry.Name}' {detail}。";
+                        record.DependencyProblem = prepared.Error;
+                        return prepared;
+                    }
+                    if (!parsed.IsVersionSatisfied(availableVersion))
+                    {
+                        prepared.Error = $"插件 '{entry.Name}' 依赖 {parsed.Describe()}，但当前版本为 {availableVersion}（版本不满足）。";
+                        record.DependencyProblem = prepared.Error;
+                        return prepared;
+                    }
+                }
+            }
+
             string packageData = Path.Combine(RootDirectory, record.Stem);
             string? error;
             PluginPackageRuntime? runtime;
@@ -1231,7 +1295,7 @@ namespace ValleyRain
         {
             bool hasPlugins = prepared.Plugins.Count > 0;
             foreach (LoadedPlugin plugin in prepared.Plugins.ToArray())
-                Unload(plugin, callShutdown: false);
+                Unload(plugin, callShutdown: false, clearSharedRuntimeState: false);
 
             if (!hasPlugins)
                 prepared.Runtime?.Release();
@@ -1441,7 +1505,11 @@ namespace ValleyRain
             }
         }
 
-        private static void Unload(LoadedPlugin plugin, bool callShutdown, string? reason = null)
+        private static void Unload(
+            LoadedPlugin plugin,
+            bool callShutdown,
+            string? reason = null,
+            bool clearSharedRuntimeState = true)
         {
             if (callShutdown && plugin.Initialized)
             {
@@ -1479,9 +1547,12 @@ namespace ValleyRain
             try { (plugin.Messaging as IDisposable)?.Dispose(); } catch { }
             try { plugin.Events?.Dispose(); } catch { }
             try { plugin.Services?.Dispose(); } catch { }
-            PluginScheduler.CancelAll(plugin.Name);
-            PluginRateLimiter.Forget(plugin.Name);
-            PluginMetrics.Forget(plugin.Name);
+            if (clearSharedRuntimeState)
+            {
+                PluginScheduler.CancelAll(plugin.Name);
+                PluginRateLimiter.Forget(plugin.Name);
+                PluginMetrics.Forget(plugin.Name);
+            }
 
             foreach (ServerCommand command in plugin.Commands)
                 Program.CommandRegistry.Unregister(command);
@@ -1504,6 +1575,7 @@ namespace ValleyRain
                     PackageName = plugin.DirectoryName
                 });
             }
+            try { ServerEvents.RemoveHandlersFromLoadContext(plugin.Runtime?.Context); } catch { }
             try { plugin.Runtime?.Release(); } catch { }
         }
 

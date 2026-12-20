@@ -431,6 +431,48 @@ namespace ValleyRain
         internal static void RaiseContainerOpenAttempt(ContainerOpenAttemptEventArgs args) => Invoke(ContainerOpenAttempt, args, nameof(ContainerOpenAttempt));
         internal static void RaisePacketReceived(PacketReceivedEventArgs args) => Invoke(PacketReceived, args, nameof(PacketReceived));
 
+        /// <summary>
+        /// Removes handlers whose declaring assembly belongs to a collectible plugin load context.
+        /// Direct <c>ServerEvents.X += handler</c> subscriptions otherwise pin the ALC and keep
+        /// firing old handlers after hot reload/unload.
+        /// </summary>
+        internal static void RemoveHandlersFromLoadContext(System.Runtime.Loader.AssemblyLoadContext? context)
+        {
+            if (context == null)
+                return;
+
+            foreach (System.Reflection.FieldInfo field in typeof(ServerEvents).GetFields(
+                         System.Reflection.BindingFlags.Static |
+                         System.Reflection.BindingFlags.Public |
+                         System.Reflection.BindingFlags.NonPublic))
+            {
+                if (!typeof(Delegate).IsAssignableFrom(field.FieldType))
+                    continue;
+
+                if (field.GetValue(null) is not Delegate current)
+                    continue;
+
+                Delegate? kept = null;
+                bool removed = false;
+                foreach (Delegate handler in current.GetInvocationList())
+                {
+                    System.Reflection.Assembly? assembly = handler.Method.DeclaringType?.Assembly;
+                    if (assembly != null &&
+                        System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(assembly) == context)
+                    {
+                        removed = true;
+                        continue;
+                    }
+                    kept = Delegate.Combine(kept, handler);
+                }
+
+                if (removed)
+                {
+                    try { field.SetValue(null, kept); } catch { }
+                }
+            }
+        }
+
         private static void Invoke<T>(Delegate? handlers, T args, string eventName) where T : class
         {
             // Priority-aware plugin listeners run before the plain C# event handlers.
